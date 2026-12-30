@@ -1,0 +1,254 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NDK: 28.2.13676358
+  BUILD_TOOLS: 35.0.0
+  PLATFORM: android-35
+  ANDROID_API: 33
+  KOTLIN: 2.1.0
+  KEY_ALIAS: nier
+  KEY_PASS: nier-android
+
+jobs:
+  native:
+    name: Android native and packer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The payload depends on everything except the app's Java, Kotlin, manifest and resources.
+      - name: Hash native inputs
+        id: inputs
+        run: |
+          echo "hash=$(git ls-files -s | grep -vP '\t(games/nier/(java|kotlin|icon)/|games/nier/AndroidManifest\.xml|android/res/|signing/|docs/)|\.md$' | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
+
+      # Saved when this job succeeds, so a failed APK job does not cost another native build.
+      - name: Restore payload
+        id: payload
+        uses: actions/cache@v4
+        with:
+          path: build/payload
+          key: payload-${{ runner.os }}-${{ steps.inputs.outputs.hash }}
+
+      - name: Install zsh
+        if: steps.payload.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh zip
+
+      - name: Setup .NET 10
+        if: steps.payload.outputs.cache-hit != 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: vendor/peanuts-native/packer/dmsh_xlate_android/**/*.csproj
+
+      - name: Cache NDK
+        if: steps.payload.outputs.cache-hit != 'true'
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/${{ env.NDK }}
+          key: ndk-${{ runner.os }}-${{ env.NDK }}
+
+      - name: Install NDK
+        if: steps.payload.outputs.cache-hit != 'true' && steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          for i in 1 2 3; do
+            rm -rf "$ANDROID_HOME/ndk/$NDK"
+            printf 'y\n%.0s' {1..30} | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK}" > /dev/null && [ -f "$ANDROID_HOME/ndk/$NDK/source.properties" ] && exit 0
+            sleep 5
+          done
+          exit 1
+
+      - name: Build upstream Android stage
+        if: steps.payload.outputs.cache-hit != 'true'
+        run: zsh vendor/peanuts-native/packer/android/build.sh "$GITHUB_WORKSPACE/build/host" all
+
+      - name: Build parallel pack workers
+        if: steps.payload.outputs.cache-hit != 'true'
+        run: |
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK" sh vendor/peanuts-native/engine/peanuts/pack_worker/build.sh \
+            "$GITHUB_WORKSPACE/build/host/stage" "$GITHUB_WORKSPACE/build/host/py/prefix/include/python3.14"
+
+      - name: Configure Android arm64
+        if: steps.payload.outputs.cache-hit != 'true'
+        run: |
+          cmake -S . -B build/android-native -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-${ANDROID_API}" -DANDROID_STL=c++_static \
+            -DNX_GAME=nier -DNX_HOST_NATIVE=ON \
+            -DNX_HOST_STAGE_DIR="$GITHUB_WORKSPACE/build/host/stage" \
+            -DNX_HOST_PYTHON_INCLUDE="$GITHUB_WORKSPACE/build/host/py/prefix/include/python3.14"
+
+      - name: Compile host, app bridge, importer, and embedded packer
+        if: steps.payload.outputs.cache-hit != 'true'
+        run: cmake --build build/android-native --target nier_010056B015FE8000 nier_0100B8E016F76000 nierimport nxpack nxadreno hook_impl main_hook --parallel 2
+
+      - name: Package runtime assets
+        if: steps.payload.outputs.cache-hit != 'true'
+        run: |
+          bash games/nier/tools/package_android_assets.sh \
+            "$GITHUB_WORKSPACE/build/host" \
+            "$GITHUB_WORKSPACE/build/asset-work" \
+            "$GITHUB_WORKSPACE/build/host-assets"
+
+      - name: Assemble native libraries and payload
+        if: steps.payload.outputs.cache-hit != 'true'
+        run: |
+          OUT="$GITHUB_WORKSPACE/build/payload"
+          LIB="$OUT/lib/arm64-v8a"
+          mkdir -p "$LIB" "$OUT/assets/pack"
+          cp build/host/stage/lib/*.so "$LIB/"
+          cp build/android-native/libnier_*.so "$LIB/"
+          cp build/android-native/libnierimport.so "$LIB/libnierimport.so"
+          cp build/android-native/libnxpack.so "$LIB/libnxpack.so"
+          cp build/android-native/native-host/libnxhost_*.so "$LIB/"
+          cp build/android-native/native-host/{libnxadreno,libhook_impl,libmain_hook}.so "$LIB/"
+          cp build/host-assets/pack/* "$OUT/assets/pack/"
+          STRIP="$ANDROID_HOME/ndk/$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          for f in "$LIB"/*.so; do "$STRIP" --strip-unneeded "$f"; done
+
+      - name: Upload native libraries and assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-payload
+          path: build/payload/
+          retention-days: 1
+          if-no-files-found: error
+
+  apk:
+    name: APK
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install SDK
+        run: |
+          [ -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ] && [ -d "$ANDROID_HOME/platforms/$PLATFORM" ] || \
+            printf 'y\n%.0s' {1..30} | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;${BUILD_TOOLS}" "platforms;${PLATFORM}" > /dev/null
+          echo "JAR=$ANDROID_HOME/platforms/$PLATFORM/android.jar" >> "$GITHUB_ENV"
+          echo "BT=$ANDROID_HOME/build-tools/$BUILD_TOOLS" >> "$GITHUB_ENV"
+
+      - name: Download native libraries and assets
+        uses: actions/download-artifact@v4
+        with:
+          name: android-payload
+          path: build/payload
+
+      - name: Restore dex
+        id: dex
+        uses: actions/cache@v4
+        with:
+          path: build/dex
+          key: dex-${{ env.KOTLIN }}-${{ env.PLATFORM }}-${{ hashFiles('games/nier/kotlin/**', 'games/nier/java/**') }}
+
+      - name: Restore Kotlin
+        if: steps.dex.outputs.cache-hit != 'true'
+        id: kotlin
+        uses: actions/cache@v4
+        with:
+          path: ~/kotlinc
+          key: kotlin-${{ env.KOTLIN }}
+
+      - name: Fetch Kotlin
+        if: steps.dex.outputs.cache-hit != 'true' && steps.kotlin.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/kotlin.zip https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN}/kotlin-compiler-${KOTLIN}.zip
+          unzip -q /tmp/kotlin.zip -d /tmp/kotlin
+          mv /tmp/kotlin/kotlinc ~/kotlinc
+
+      - name: Compile Kotlin
+        if: steps.dex.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/kclasses
+          ~/kotlinc/bin/kotlinc -jvm-target 1.8 -no-reflect -nowarn -cp "$JAR" -d build/kclasses \
+            $(find games/nier/kotlin games/nier/java -name '*.kt' -o -name '*.java')
+
+      - name: Compile Java
+        if: steps.dex.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/classes
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$JAR" \
+            -cp "$JAR:build/kclasses:$HOME/kotlinc/lib/kotlin-stdlib.jar" -d build/classes \
+            $(find games/nier/java -name '*.java')
+
+      - name: Dex
+        if: steps.dex.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/dex
+          "$BT/d8" --release --min-api 29 --lib "$JAR" --output build/dex \
+            $(find build/classes build/kclasses -name '*.class') "$HOME/kotlinc/lib/kotlin-stdlib.jar"
+
+      - name: Version
+        run: |
+          echo "VERSION_CODE=$(date +%s)" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=1.$(date +%y.%m%d.%H%M)" >> "$GITHUB_ENV"
+
+      - name: Resources and assets
+        run: |
+          mkdir -p build/apk/lib/arm64-v8a build/apk/assets/pack build/apk/assets/licenses/peanuts-native
+          cp -a build/payload/lib/arm64-v8a/. build/apk/lib/arm64-v8a/
+          cp -a build/payload/assets/pack/. build/apk/assets/pack/
+          cp vendor/peanuts-native/UPSTREAM.md build/apk/assets/licenses/peanuts-native/
+          mkdir -p build/apk/assets/licenses/peanuts-native/third_party
+          cp vendor/peanuts-native/third_party/README.md build/apk/assets/licenses/peanuts-native/third_party/README.md
+          while IFS= read -r -d '' file; do
+            relative="${file#vendor/peanuts-native/}"
+            destination="build/apk/assets/licenses/peanuts-native/$relative"
+            mkdir -p "$(dirname "$destination")"
+            cp "$file" "$destination"
+          done < <(find vendor/peanuts-native -type f \
+            \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' -o -path '*/LICENSES/*' \) -print0)
+          sed 's/<application/<application android:icon="@mipmap\/ic_launcher"/' games/nier/AndroidManifest.xml > build/AndroidManifest.xml
+          "$BT/aapt2" compile --dir android/res -o build/res.zip
+          "$BT/aapt2" compile --dir games/nier/icon/res -o build/icon.zip
+          "$BT/aapt2" link -o build/base.apk -I "$JAR" --manifest build/AndroidManifest.xml \
+            --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+            -A build/apk/assets build/res.zip build/icon.zip
+
+      - name: Package and align
+        run: |
+          (cd build/apk && zip -q -r -9 ../base.apk lib)
+          zip -q -j build/base.apk build/dex/classes.dex
+          "$BT/zipalign" -f -p 4 build/base.apk build/aligned.apk
+
+      - name: Sign
+        run: |
+          mkdir -p out
+          "$BT/apksigner" sign --ks signing/nier.jks --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEY_PASS" --key-pass "pass:$KEY_PASS" \
+            --out out/NieR-Android.apk build/aligned.apk
+          "$BT/apksigner" verify out/NieR-Android.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NieR-Android
+          path: out/NieR-Android.apk
+          if-no-files-found: error

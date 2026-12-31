@@ -558,10 +558,15 @@ static uint64_t g_t_begin, g_t_prep, g_t_commit, g_t_slot, g_t_join;
 // Submission start, step by step (DM_VK_SUBSTEPS, log only): ns summed over a window of submissions, printed every 300
 static uint64_t g_ss_floor, g_ss_slotdone, g_ss_enc, g_ss_reset, g_ss_gp, g_ss_encstart, g_ss_bar, g_ss_draw; static uint64_t g_ss_win;
 static uint64_t g_ss_rcb, g_ss_bcb, g_ss_gbar, g_ss_ts;   // inside reset and begin (DM_VK_SUBSTEPS)
-// Reset ahead (DM_VK_PRERESET, default 1): the next slot's command buffers are reset on a thread of their own once the GPU is done with them,
-// because the driver's reset took 22-35 ms of the replay thread in heavy frames. ra_state: 0 as last recorded, 1 being reset, 2 reset
+// Reset ahead, with the test variants of the reset (live from the next submission):
+// DM_VK_RESET_MODE 0: off, every reset on the replay thread; 1 (default): a helper thread resets the main command buffer of the next slots once their
+// fences are done; 2: as 1, and the helper also resets the slots' chunk command buffers (part_begin resets them again before use).
+// DM_VK_RESET_AHEAD (1-7, default 4): how many slots ahead the helper works.
 static pthread_mutex_t g_ra_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ra_cv = PTHREAD_COND_INITIALIZER;
-static int g_ra_state[NSLOT], g_ra_up; static unsigned g_ra_first; static uint64_t g_ra_hit, g_ra_ns;   // g_ra_first: the slot needed next
+static int g_ra_state[NSLOT], g_ra_up; static unsigned g_ra_first;   // g_ra_first: the slot needed next; state 1: being reset, 2: reset
+// Counters for the windowed reset lines (atomic: the helper, the replay thread and the encoder thread add to them)
+static _Atomic uint64_t g_rc_hit, g_rc_miss, g_rc_wait_ns, g_rc_main_n, g_rc_main_ns, g_rc_help_n, g_rc_help_main_ns, g_rc_help_chunk_ns, g_rc_part_n, g_rc_part_ns;
+static int ra_mode(void) { return VKA_ENV("DM_VK_RESET_MODE", 1); }
 static void *ra_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&g_ra_mu);
@@ -570,25 +575,34 @@ static void *ra_main(void *arg) {
         if (i0 == NSLOT) { pthread_cond_wait(&g_ra_cv, &g_ra_mu); continue; }
         unsigned j = (g_ra_first + i0) % NSLOT;
         pthread_mutex_unlock(&g_ra_mu);
-        struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+        uint64_t t0 = now_ns();
         vk.vkResetCommandBuffer(g_slot[j].cb, 0);
-        for (unsigned i = 0; i < NCHUNK; i++) if (g_slot[j].x[i]) vk.vkResetCommandBuffer(g_slot[j].x[i], 0);
-        clock_gettime(CLOCK_MONOTONIC, &b);
+        atomic_fetch_add(&g_rc_help_main_ns, now_ns() - t0); atomic_fetch_add(&g_rc_help_n, 1);
+        if (ra_mode() == 2)
+            for (unsigned i = 0; i < NCHUNK; i++) if (g_slot[j].x[i]) {
+                uint64_t c0 = now_ns(); vk.vkResetCommandBuffer(g_slot[j].x[i], 0);
+                atomic_fetch_add(&g_rc_help_chunk_ns, now_ns() - c0); atomic_fetch_add(&g_rc_help_n, 1);
+            }
         pthread_mutex_lock(&g_ra_mu);
-        g_ra_ns += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec));
         g_ra_state[j] = 2; pthread_cond_broadcast(&g_ra_cv);
     }
     return NULL;
 }
-static int ra_take(unsigned k) {   // 1: the slot's buffers are already reset
+static int ra_take(unsigned k) {   // 1: the slot's main command buffer was reset ahead
+    if (!ra_mode()) return 0;
     pthread_mutex_lock(&g_ra_mu);
-    while (g_ra_state[k] == 1) pthread_cond_wait(&g_ra_cv, &g_ra_mu);
-    int done = g_ra_state[k] == 2; g_ra_state[k] = 0; g_ra_hit += (uint64_t)done;
+    if (g_ra_state[k] == 1) {
+        uint64_t t0 = now_ns();
+        while (g_ra_state[k] == 1) pthread_cond_wait(&g_ra_cv, &g_ra_mu);
+        atomic_fetch_add(&g_rc_wait_ns, now_ns() - t0);
+    }
+    int done = g_ra_state[k] == 2; g_ra_state[k] = 0;
+    atomic_fetch_add(done ? &g_rc_hit : &g_rc_miss, 1);
     pthread_mutex_unlock(&g_ra_mu);
     return done;
 }
 static void ra_ahead(unsigned j, uint64_t done) {
-    if (!VKA_ENV("DM_VK_PRERESET", 1) || g_slot[j].vf_on || !g_slot[j].fence || g_slot[j].fence > done) return;
+    if (g_slot[j].vf_on || !g_slot[j].fence || g_slot[j].fence > done) return;
     if (!g_ra_up) { pthread_t t; if (pthread_create(&t, NULL, ra_main, NULL)) return; pthread_detach(t); g_ra_up = 1; }
     pthread_mutex_lock(&g_ra_mu);
     if (!g_ra_state[j]) { g_ra_state[j] = 1; pthread_cond_broadcast(&g_ra_cv); }
@@ -668,7 +682,9 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     g_ss_slotdone += now_ns() - tsd0;
     uint64_t tr0 = now_ns();
     g_cb = g_slot[k].cb;
-    uint64_t tq0 = now_ns(); if (!ra_take(k)) vk.vkResetCommandBuffer(g_cb, 0); g_ss_rcb += now_ns() - tq0;
+    uint64_t tq0 = now_ns();
+    if (!ra_take(k)) { vk.vkResetCommandBuffer(g_cb, 0); atomic_fetch_add(&g_rc_main_ns, now_ns() - tq0); atomic_fetch_add(&g_rc_main_n, 1); }
+    g_ss_rcb += now_ns() - tq0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t tq1 = now_ns(); vk.vkBeginCommandBuffer(g_cb, &bi); g_ss_bcb += now_ns() - tq1;
     uint64_t tq2 = now_ns(); vka_gbar_cb(g_cb); g_ss_gbar += now_ns() - tq2;   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
@@ -707,8 +723,11 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     // little worse than 150 (2026-11-21)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150);   // live: from the next submission
     g_nx = 0; g_chunk_d0 = g_stat_draws;
-    pthread_mutex_lock(&g_ra_mu); g_ra_first = (k + 1) % NSLOT; pthread_mutex_unlock(&g_ra_mu);
-    for (unsigned a = 1; a <= 4; a++) ra_ahead((k + a) % NSLOT, done);
+    if (ra_mode()) {
+        int ahead = VKA_ENV("DM_VK_RESET_AHEAD", 4); if (ahead < 1) ahead = 1; if (ahead > NSLOT - 1) ahead = NSLOT - 1;
+        pthread_mutex_lock(&g_ra_mu); g_ra_first = (k + 1) % NSLOT; pthread_mutex_unlock(&g_ra_mu);
+        for (int a = 1; a <= ahead; a++) ra_ahead((k + a) % NSLOT, done);
+    }
     g_t_begin += now_ns() - tb0;
     if (VKA_ENV("DM_VK_SUBSTEPS", 1) && ++g_ss_win >= 300) {
         double n = (double)g_ss_win * 1e6;   // ns -> ms per submission
@@ -716,8 +735,24 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
              (unsigned long long)g_ss_win, g_ss_floor / n, g_ss_slotdone / n, g_ss_enc / n, g_ss_reset / n, g_ss_gp / n, g_ss_encstart / n, g_ss_bar / n, g_ss_draw / n);
         VLOG("submission start, reset and begin split, mean ms over %llu submissions: command buffer reset %.2f, begin %.2f, game barrier setup %.2f, timestamp block %.2f",
              (unsigned long long)g_ss_win, g_ss_rcb / n, g_ss_bcb / n, g_ss_gbar / n, g_ss_ts / n);
-        pthread_mutex_lock(&g_ra_mu); uint64_t hit = g_ra_hit, rns = g_ra_ns; g_ra_hit = 0; g_ra_ns = 0; pthread_mutex_unlock(&g_ra_mu);
-        VLOG("reset ahead: %llu of %llu submissions found their buffer reset, reset thread %.2f ms a submission", (unsigned long long)hit, (unsigned long long)g_ss_win, rns / n);
+        {
+            static uint64_t w_ch0, w_dr0;
+            double sub = (double)g_ss_win, ms = 1e6 * sub;
+            uint64_t ch = g_n_chunks, dr = g_stat_draws;
+            double parts = (double)(ch - w_ch0) / sub, draws = (double)(dr - w_dr0) / sub; w_ch0 = ch; w_dr0 = dr;
+            uint64_t hit = atomic_exchange(&g_rc_hit, 0), miss = atomic_exchange(&g_rc_miss, 0), wait = atomic_exchange(&g_rc_wait_ns, 0);
+            uint64_t mn = atomic_exchange(&g_rc_main_n, 0), mns = atomic_exchange(&g_rc_main_ns, 0);
+            uint64_t hn = atomic_exchange(&g_rc_help_n, 0), hm = atomic_exchange(&g_rc_help_main_ns, 0), hc = atomic_exchange(&g_rc_help_chunk_ns, 0);
+            uint64_t pn = atomic_exchange(&g_rc_part_n, 0), pns = atomic_exchange(&g_rc_part_ns, 0);
+            VLOG("reset [mode %d, ahead %d]: over %llu submissions, %.1f parts and %.0f draws each", ra_mode(), VKA_ENV("DM_VK_RESET_AHEAD", 4),
+                 (unsigned long long)g_ss_win, parts, draws);
+            VLOG("reset replay thread: main reset %.2f ms each (%.2f a submission, %llu of them not ready ahead), waited for the helper %.2f ms each (%llu ready, %llu not)",
+                 mns / ms, (double)mn / sub, (unsigned long long)mn, wait / ms, (unsigned long long)hit, (unsigned long long)miss);
+            VLOG("reset helper: %.2f ms each (main %.2f, chunks %.2f), %.2f resets each",
+                 (double)(hm + hc) / ms, (double)hm / ms, (double)hc / ms, (double)hn / sub);
+            VLOG("reset parts (encoder or replay thread): %.2f ms each, %.2f resets each",
+                 (double)pns / ms, (double)pn / sub);
+        }
         g_ss_floor = g_ss_slotdone = g_ss_enc = g_ss_reset = g_ss_gp = g_ss_encstart = g_ss_bar = g_ss_draw = 0; g_ss_win = 0;
         g_ss_rcb = g_ss_bcb = g_ss_gbar = g_ss_ts = 0;
     }
@@ -741,7 +776,7 @@ static void part_submit(const void *a) {   // the part ends and goes to the queu
 }
 static void part_begin(const void *a) {
     part_arg pa; memcpy(&pa, a, sizeof pa); VkCommandBuffer cb = pa.cb;
-    vk.vkResetCommandBuffer(cb, 0);
+    uint64_t pr0 = now_ns(); vk.vkResetCommandBuffer(cb, 0); atomic_fetch_add(&g_rc_part_ns, now_ns() - pr0); atomic_fetch_add(&g_rc_part_n, 1);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk.vkBeginCommandBuffer(cb, &bi);
     if (pa.q != UINT32_MAX) qf.write(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, pa.q);

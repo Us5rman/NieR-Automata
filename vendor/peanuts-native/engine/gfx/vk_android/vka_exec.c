@@ -567,6 +567,13 @@ static int g_ra_state[NSLOT], g_ra_up; static unsigned g_ra_first;   // g_ra_fir
 // Counters for the windowed reset lines (atomic: the helper, the replay thread and the encoder thread add to them)
 static _Atomic uint64_t g_rc_hit, g_rc_miss, g_rc_wait_ns, g_rc_main_n, g_rc_main_ns, g_rc_help_n, g_rc_help_main_ns, g_rc_help_chunk_ns, g_rc_part_n, g_rc_part_ns;
 static int ra_mode(void) { return VKA_ENV("DM_VK_RESET_MODE", 1); }
+// DM_VK_POOL_RESET: 1 (default) one vkResetCommandPool per slot; 0 one vkResetCommandBuffer per buffer. Read when the slot pools are made.
+static int pool_mode(void) { return VKA_ENV("DM_VK_POOL_RESET", 1); }
+static VkCommandPoolCreateFlags pool_flags(void) { return pool_mode() ? 0 : VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; }
+static void slot_reset(unsigned j) {
+    if (pool_mode()) vk.vkResetCommandPool(V.dev, g_pool[j], 0);
+    else vk.vkResetCommandBuffer(g_slot[j].cb, 0);
+}
 static void *ra_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&g_ra_mu);
@@ -576,9 +583,9 @@ static void *ra_main(void *arg) {
         unsigned j = (g_ra_first + i0) % NSLOT;
         pthread_mutex_unlock(&g_ra_mu);
         uint64_t t0 = now_ns();
-        vk.vkResetCommandBuffer(g_slot[j].cb, 0);
+        slot_reset(j);
         atomic_fetch_add(&g_rc_help_main_ns, now_ns() - t0); atomic_fetch_add(&g_rc_help_n, 1);
-        if (ra_mode() == 2)
+        if (ra_mode() == 2 && !pool_mode())
             for (unsigned i = 0; i < NCHUNK; i++) if (g_slot[j].x[i]) {
                 uint64_t c0 = now_ns(); vk.vkResetCommandBuffer(g_slot[j].x[i], 0);
                 atomic_fetch_add(&g_rc_help_chunk_ns, now_ns() - c0); atomic_fetch_add(&g_rc_help_n, 1);
@@ -658,7 +665,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     { uint64_t tj0 = now_ns(); vka_mem_join_due(); g_t_join += now_ns() - tj0; }   // parts of a pool placed by parts that a range given to the GPU lies across, joined into one (vka_mem.c "Joining parts"): before anything is recorded
     g_sub_draws0 = g_stat_draws; g_sub_ops0 = g_stat_ops; g_sub_skip0 = g_stat_skipped; g_sub_t0 = now_ns(); g_n_sub++; g_rc_rec = 1; g_rcg_n = 0;
     if (!g_pool[NSLOT - 1]) {
-        VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
+        VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = pool_flags(), .queueFamilyIndex = V.qf};
         for (int i = 0; i < NSLOT; i++) {
             VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
             if (vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_pool[i]) || ((ai.commandPool = g_pool[i]), vk.vkAllocateCommandBuffers(V.dev, &ai, &g_slot[i].cb))) { VRED("submission command buffers not made"); g_pool[NSLOT - 1] = VK_NULL_HANDLE; return; }
@@ -683,7 +690,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     uint64_t tr0 = now_ns();
     g_cb = g_slot[k].cb;
     uint64_t tq0 = now_ns();
-    if (!ra_take(k)) { vk.vkResetCommandBuffer(g_cb, 0); atomic_fetch_add(&g_rc_main_ns, now_ns() - tq0); atomic_fetch_add(&g_rc_main_n, 1); }
+    if (!ra_take(k)) { slot_reset(k); atomic_fetch_add(&g_rc_main_ns, now_ns() - tq0); atomic_fetch_add(&g_rc_main_n, 1); }
     g_ss_rcb += now_ns() - tq0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t tq1 = now_ns(); vk.vkBeginCommandBuffer(g_cb, &bi); g_ss_bcb += now_ns() - tq1;
@@ -744,7 +751,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
             uint64_t mn = atomic_exchange(&g_rc_main_n, 0), mns = atomic_exchange(&g_rc_main_ns, 0);
             uint64_t hn = atomic_exchange(&g_rc_help_n, 0), hm = atomic_exchange(&g_rc_help_main_ns, 0), hc = atomic_exchange(&g_rc_help_chunk_ns, 0);
             uint64_t pn = atomic_exchange(&g_rc_part_n, 0), pns = atomic_exchange(&g_rc_part_ns, 0);
-            VLOG("reset [mode %d, ahead %d]: over %llu submissions, %.1f parts and %.0f draws each", ra_mode(), VKA_ENV("DM_VK_RESET_AHEAD", 4),
+            VLOG("reset [mode %d, ahead %d, pool %d]: over %llu submissions, %.1f parts and %.0f draws each", ra_mode(), VKA_ENV("DM_VK_RESET_AHEAD", 4), pool_mode(),
                  (unsigned long long)g_ss_win, parts, draws);
             VLOG("reset replay thread: main reset %.2f ms each (%.2f a submission, %llu of them not ready ahead), waited for the helper %.2f ms each (%llu ready, %llu not)",
                  mns / ms, (double)mn / sub, (unsigned long long)mn, wait / ms, (unsigned long long)hit, (unsigned long long)miss);
@@ -776,7 +783,7 @@ static void part_submit(const void *a) {   // the part ends and goes to the queu
 }
 static void part_begin(const void *a) {
     part_arg pa; memcpy(&pa, a, sizeof pa); VkCommandBuffer cb = pa.cb;
-    uint64_t pr0 = now_ns(); vk.vkResetCommandBuffer(cb, 0); atomic_fetch_add(&g_rc_part_ns, now_ns() - pr0); atomic_fetch_add(&g_rc_part_n, 1);
+    uint64_t pr0 = now_ns(); if (!pool_mode()) vk.vkResetCommandBuffer(cb, 0); atomic_fetch_add(&g_rc_part_ns, now_ns() - pr0); atomic_fetch_add(&g_rc_part_n, 1);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk.vkBeginCommandBuffer(cb, &bi);
     if (pa.q != UINT32_MAX) qf.write(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, pa.q);

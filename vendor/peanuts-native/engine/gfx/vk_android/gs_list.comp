@@ -18,13 +18,16 @@ uint fetch(uint i) {
     return uint(int(v) + base_vertex);
 }
 
+shared uint at;
+
 void main() {
+    uint t = gl_LocalInvocationIndex;
     uint start = gl_WorkGroupID.x * 64u;
-    if (gl_LocalInvocationIndex == 0u) {
-        uint n = min(tris - start, 64u);
-        uint at = atomicAdd(count[count_word], n * 3u);
-        for (uint t = 0u; t < n; t++)
-            for (uint k = 0u; k < 3u; k++)
-                list[list_word + at + t * 3u + k] = fetch((start + t) * 3u + k);
-    }
+    if (t == 0u)
+        at = atomicAdd(count[count_word], min(tris - start, 64u) * 3u);
+    memoryBarrierShared();
+    barrier();
+    if (start + t < tris)
+        for (uint k = 0u; k < 3u; k++)
+            list[list_word + at + t * 3u + k] = fetch((start + t) * 3u + k);
 }

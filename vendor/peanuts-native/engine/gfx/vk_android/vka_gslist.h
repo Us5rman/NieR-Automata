@@ -69,6 +69,7 @@ static void gsl_flush(void) {
         vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, GSL.layout, 0, 3, w);
         vk.vkCmdPushConstants(g_cb, GSL.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof j->pc, &j->pc);
         vk.vkCmdDispatch(g_cb, (j->pc.tris + 63) / 64, 1, 1);
+        vka_gp_note('c', 0x67736c697374ull, 0, (j->pc.tris + 63) / 64);
     }
     vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     GSL.n = 0;

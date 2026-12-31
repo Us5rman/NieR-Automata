@@ -116,7 +116,42 @@ static int span_pct(void) { int vka_floor_adpf(void); int p = VKA_ENV("DM_VK_ADP
 static int64_t span_target(double period_s, int pct) { (void)period_s; int64_t vka_floor_period_ns(void); return vka_floor_period_ns() * pct / 100; }
 uint64_t vka_floor_span_of(uint64_t f); uint64_t vka_frame_start_ns(uint64_t f); uint64_t now_ns(void);
 static void pace_tick(double period_s);
+static int rate_tint(int fps) { return fps >= 50 ? 1 : fps >= 30 ? 2 : 3; }
+static int load_tint(int pct) { return pct < 75 ? 1 : pct < 90 ? 2 : 3; }
+static void stat_file_tick(void) {
+    const char *path = getenv("NX_STAT_FILE");
+    if (!path || !*path) return;
+    static int64_t since; static int frames;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    if (!since) { since = now; return; }
+    frames++;
+    if (now - since < 500000000ll) return;
+    double ms = (double)(now - since) / 1e6 / frames;
+    since = now; frames = 0;
+    int fps = (int)(1000.0 / ms + 0.5);
+    double gpu = -1; uint64_t f = vka_frame();
+    for (uint64_t k = 2; k < 14 && k < f && !(gpu > 0); k++) gpu = gpb_gpu_ms(f - k);
+    long total = 0, avail_kb = 0, pages = 0;
+    char line[128];
+    FILE *in = fopen("/proc/meminfo", "r");
+    if (in) { while (fgets(line, sizeof line, in)) { sscanf(line, "MemTotal: %ld", &total); sscanf(line, "MemAvailable: %ld", &avail_kb); } fclose(in); }
+    in = fopen("/proc/self/statm", "r");
+    if (in) { if (fscanf(in, "%*s %ld", &pages) != 1) pages = 0; fclose(in); }
+    char tmp[512];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return;
+    FILE *out = fopen(tmp, "w");
+    if (!out) return;
+    fprintf(out, "FPS\t%d\t%d\n", fps, rate_tint(fps));
+    fprintf(out, "MS\t%.1f\t%d\n", ms, rate_tint(fps));
+    if (gpu > 0) fprintf(out, "GPU\t%.1f ms\t%d\n", gpu, load_tint((int)(gpu * 100 / ms)));
+    if (total > 0) { int used = (int)((total - avail_kb) * 100 / total); fprintf(out, "RAM\t%d%%\t%d\n", used, load_tint(used)); }
+    if (pages > 0) fprintf(out, "APP\t%ldM\t0\n", pages * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
+    fclose(out);
+    rename(tmp, path);
+}
 void vka_perf_frame(double period_s) {
+    stat_file_tick();
     pace_tick(period_s);
     if (period_s > 0.004 && period_s < 0.2) {   // the shortest period the game asked for (vka_dev.c vka_floor_period_ns)
         // a period counts once 60 presents in a row asked for it (within 2 %): a single present at one vsync of a 120 Hz tick (8.3 ms) during a menu or a load

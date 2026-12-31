@@ -553,6 +553,8 @@ void vka_exec_stall_parts(void) {
 // queue-idle wait, vka_mem_join_stats, and the join scan and work). A player's Ocarina of Time log had "submission start" 171 ms of a 208 ms recording a frame with the
 // replay thread on a core 34 ms: read as one number it looked like the joins' scan or the texture pool's work, and was the slot waits
 static uint64_t g_t_begin, g_t_prep, g_t_commit, g_t_slot, g_t_join;
+// Submission start, step by step (DM_VK_SUBSTEPS, log only): ns summed over a window of submissions, printed every 300
+static uint64_t g_ss_floor, g_ss_slotdone, g_ss_enc, g_ss_reset, g_ss_gp, g_ss_encstart, g_ss_bar, g_ss_draw; static uint64_t g_ss_win;
 static _Atomic int g_rec_tid;   // the thread that records submissions (the replay worker, or the submitting thread inline): the pace line's thread statistics
 void vka_exec_phases(uint64_t *begin, uint64_t *prep, uint64_t *commit) { *begin = g_t_begin; *prep = g_t_prep; *commit = g_t_commit; }
 void vka_exec_begin_parts(uint64_t *slot, uint64_t *join) { *slot = g_t_slot; *join = g_t_join; }
@@ -598,7 +600,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     { uint64_t f = g_job_frame_set ? g_job_frame : g_frame; if (atomic_load(&g_fstart_f[f % 64]) != f) { atomic_store(&g_fstart[f % 64], now_ns()); atomic_store(&g_fstart_f[f % 64], f); } }
     g_npost = 0; g_rc_rec = 0; g_cb = VK_NULL_HANDLE;
     if (!vka_init()) return;
-    vka_gpu_floor();
+    { uint64_t tf0 = now_ns(); vka_gpu_floor(); g_ss_floor += now_ns() - tf0; }
     if (vka_hung()) { VRED_ONCE("GPU hang: submissions from now on run their effects without the GPU"); return; }   // no command buffer: gpb_sub_commit takes the CPU path
     { uint64_t tj0 = now_ns(); vka_mem_join_due(); g_t_join += now_ns() - tj0; }   // parts of a pool placed by parts that a range given to the GPU lies across, joined into one (vka_mem.c "Joining parts"): before anything is recorded
     g_sub_draws0 = g_stat_draws; g_sub_ops0 = g_stat_ops; g_sub_skip0 = g_stat_skipped; g_sub_t0 = now_ns(); g_n_sub++; g_rc_rec = 1; g_rcg_n = 0;
@@ -620,9 +622,12 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
         if (g_slot_ts[k]) gpu_slot_done(k);   // its GPU times are there (its timeline fence may come later)
     } else if (g_slot[k].fence) vka_wait_done(g_slot[k].fence, UINT64_MAX);
     g_t_slot += now_ns() - ts0;
+    uint64_t tsd0 = now_ns();
     sh_save(k);   // the slot's segment timestamps, kept for reports whose effects run later (carried to a signal), before this use resets them
     uint64_t done = vka_done();
     for (unsigned i = 0; i < NSLOT; i++) if (g_slot_ts[i] && g_slot[i].fence <= done) gpu_slot_done(i);
+    g_ss_slotdone += now_ns() - tsd0;
+    uint64_t tr0 = now_ns();
     g_cb = g_slot[k].cb;
     vk.vkResetCommandBuffer(g_cb, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -643,13 +648,18 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
         }
         if (g_sqp) qf.reset(g_cb, g_sqp, (uint32_t)g_sq_base, SEGQ);
     }
-    vka_gp_sub_begin(g_cb, g_frame);
-    vka_enc_start(g_cb);
-    vka_barrier(g_cb);   // the host's writes to guest memory before this submission (made available by the submit), and earlier submissions' writes
+    g_ss_reset += now_ns() - tr0;
+    uint64_t te0 = now_ns(); vka_enc_sync(); g_ss_enc += now_ns() - te0;   // the encoder wait that vka_enc_start makes first
+    uint64_t tg0 = now_ns(); vka_gp_sub_begin(g_cb, g_frame); g_ss_gp += now_ns() - tg0;
+    uint64_t tn0 = now_ns(); vka_enc_start(g_cb); g_ss_encstart += now_ns() - tn0;
+    uint64_t tb1 = now_ns(); vka_barrier(g_cb);   // the host's writes to guest memory before this submission (made available by the submit), and earlier submissions' writes
     if (!cont) { uint64_t tp0 = now_ns(); vka_tex_prepare(g_cb, reserved ? reserved : vka_fence_last() + 1); g_t_prep += now_ns() - tp0;   // inline submits are serialized; their commit takes the next fence
                  vka_barrier(g_cb); }   // the re-uploads of CPU-written textures before the submission's draws read them
+    g_ss_bar += now_ns() - tb1;
+    uint64_t td0 = now_ns();
     vka_draw_sub_begin(g_cb, k);
     { void vka_pso_pause(int on); vka_pso_pause(0); }   // the game submits: resumed (gpb_drain paused the pipeline threads)
+    g_ss_draw += now_ns() - td0;
     // 150 (was 600; with DM_VK_CHUNK_PASS 150): the GPU waits for the first part while the rest is recorded, and a game that submits frame N+1 only after frame
     // N's GPU work (Breath of the Wild) leaves it idle that long every frame; the GPU then also ran under the clock governor's step-up (81 % busy at 550-615 MHz). Breath of
     // the Wild's field on the Thor (Turnip): 47.2 -> 52.5 fps, head 3.4 -> 1.9 ms, GPU clock 615 -> 680 MHz; 64 for the in-pass split was worse (39 fps), 100 and 250 a
@@ -657,6 +667,12 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150);   // live: from the next submission
     g_nx = 0; g_chunk_d0 = g_stat_draws;
     g_t_begin += now_ns() - tb0;
+    if (VKA_ENV("DM_VK_SUBSTEPS", 1) && ++g_ss_win >= 300) {
+        double n = (double)g_ss_win * 1e6;   // ns -> ms per submission
+        VLOG("submission start steps, mean ms over %llu submissions: gpu floor %.2f, slot done and save %.2f, encoder sync %.2f, reset and begin %.2f, gp begin %.2f, encoder start %.2f, barrier %.2f, draw setup %.2f",
+             (unsigned long long)g_ss_win, g_ss_floor / n, g_ss_slotdone / n, g_ss_enc / n, g_ss_reset / n, g_ss_gp / n, g_ss_encstart / n, g_ss_bar / n, g_ss_draw / n);
+        g_ss_floor = g_ss_slotdone = g_ss_enc = g_ss_reset = g_ss_gp = g_ss_encstart = g_ss_bar = g_ss_draw = 0; g_ss_win = 0;
+    }
 }
 
 // A long submission goes to the queue in parts, so the GPU starts on its first passes while the rest is recorded: before the first pass after DM_VK_CHUNK draws (default

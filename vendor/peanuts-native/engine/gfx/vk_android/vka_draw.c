@@ -3053,7 +3053,7 @@ DRAW_STEP int draw_shaders(draw_st *c) {
     { const char *sk = VKA_ENV_STR("DM_VK_DRAW_SKIP_KEY");
       if (sk && sh[1]) { char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)sh[1]->key); if (strstr(sk, hex)) { g_skipped++; return 0; } } }
     c->gsl = 0;
-    if (VKA_ENV("DM_VK_GS_LIST", 0) && !mesh && !tfc && !d->rast_discard && !g_fs_sub && !g_pp_side && sh[2] && dw == NULL && di && di->prim == NVN_DRAW_PRIMITIVE_TRIANGLES &&
+    if (VKA_ENV("DM_VK_GS_LIST", 1) && !mesh && !tfc && !d->rast_discard && !g_fs_sub && !g_pp_side && sh[2] && dw == NULL && di && di->prim == NVN_DRAW_PRIMITIVE_TRIANGLES &&
         (sh[2]->key == 0x137b54dc5462e5bbull || sh[2]->key == 0x4a2b0df808307d63ull || sh[2]->key == 0x5dc6fcf19e502bf2ull || sh[2]->key == 0x636a45f7fa065f43ull) &&
         !sh[3] && !sh[4] && gsl_prepare(d, di, &c->gsl_j)) { sh[2] = NULL; c->gsl = 1; }
     if (d->poly.cull == NVN_FACE_FRONT_AND_BACK && !d->rast_discard) { vka_rtlog_skip(rt, has_rt, d, "not drawn: both faces culled"); return 0; }

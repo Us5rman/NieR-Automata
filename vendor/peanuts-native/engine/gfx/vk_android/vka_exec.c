@@ -567,8 +567,8 @@ static int g_ra_state[NSLOT], g_ra_up; static unsigned g_ra_first;   // g_ra_fir
 // Counters for the windowed reset lines (atomic: the helper, the replay thread and the encoder thread add to them)
 static _Atomic uint64_t g_rc_hit, g_rc_miss, g_rc_wait_ns, g_rc_main_n, g_rc_main_ns, g_rc_help_n, g_rc_help_main_ns, g_rc_help_chunk_ns, g_rc_part_n, g_rc_part_ns;
 static int ra_mode(void) { return VKA_ENV("DM_VK_RESET_MODE", 1); }
-// DM_VK_POOL_RESET: 0 (default) one vkResetCommandBuffer per buffer; 1 one vkResetCommandPool per slot. Read when the slot pools are made.
-static int pool_mode(void) { return VKA_ENV("DM_VK_POOL_RESET", 0); }
+// DM_VK_POOL_RESET: 1 (default) one vkResetCommandPool per slot; 0 one vkResetCommandBuffer per buffer. Read when the slot pools are made.
+static int pool_mode(void) { return VKA_ENV("DM_VK_POOL_RESET", 1); }
 static VkCommandPoolCreateFlags pool_flags(void) { return pool_mode() ? 0 : VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; }
 static void slot_reset(unsigned j) {
     if (pool_mode()) vk.vkResetCommandPool(V.dev, g_pool[j], 0);

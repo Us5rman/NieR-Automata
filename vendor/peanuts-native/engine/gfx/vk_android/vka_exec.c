@@ -4,6 +4,8 @@
 // colour / depth-stencil / texture clears, buffer and texture copies, inline updates and fills, barriers, events, counters and fences. Draws and dispatches log once and are skipped
 // until the shader side lands. Every transfer op is followed by a full memory barrier: correct, not fast
 #include "vka.h"
+#include <pthread.h>
+#include <time.h>
 #include "../nvn/nvn_gpu.h"
 #include "../nvn/nvn_progsnap.h"   // BindProgram records' program copies
 #include "../nvn/nvn_timestamp.h"
@@ -34,7 +36,7 @@ enum { NCHUNK = 32 };
 static struct { VkCommandBuffer cb; uint64_t fence; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_i;
 static int g_chunk_draws = -1, g_nx; static uint64_t g_chunk_d0;   // chunk(): draws a part, parts this submission, draws at its part's start
-static VkCommandPool g_pool;
+static VkCommandPool g_pool[NSLOT];   // one a slot: the reset thread resets a slot's buffers while another slot records
 static VkCommandBuffer g_cb;   // the submission being recorded (NULL without a device)
 VkCommandBuffer vka_rp_cb(void) { return g_cb; }
 typedef struct { int kind; uint32_t mode, v, type; uint64_t addr, q0, q1; } pop;   // kind 1 event, 2 counter report, 3 frame span, 4 report marker (DM_VK_RC_LOG), 5 counted samples-passed report, 6 occlusion queries given back unread (q0..q1: their sequence numbers)
@@ -556,6 +558,42 @@ static uint64_t g_t_begin, g_t_prep, g_t_commit, g_t_slot, g_t_join;
 // Submission start, step by step (DM_VK_SUBSTEPS, log only): ns summed over a window of submissions, printed every 300
 static uint64_t g_ss_floor, g_ss_slotdone, g_ss_enc, g_ss_reset, g_ss_gp, g_ss_encstart, g_ss_bar, g_ss_draw; static uint64_t g_ss_win;
 static uint64_t g_ss_rcb, g_ss_bcb, g_ss_gbar, g_ss_ts;   // inside reset and begin (DM_VK_SUBSTEPS)
+// Reset ahead (DM_VK_PRERESET, default 1): the next slot's command buffers are reset on a thread of their own once the GPU is done with them,
+// because the driver's reset took 22-35 ms of the replay thread in heavy frames. ra_state: 0 as last recorded, 1 being reset, 2 reset
+static pthread_mutex_t g_ra_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ra_cv = PTHREAD_COND_INITIALIZER;
+static int g_ra_state[NSLOT], g_ra_up; static unsigned g_ra_first; static uint64_t g_ra_hit, g_ra_ns;   // g_ra_first: the slot needed next
+static void *ra_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_ra_mu);
+    for (;;) {
+        unsigned i0 = 0; while (i0 < NSLOT && g_ra_state[(g_ra_first + i0) % NSLOT] != 1) i0++;
+        if (i0 == NSLOT) { pthread_cond_wait(&g_ra_cv, &g_ra_mu); continue; }
+        unsigned j = (g_ra_first + i0) % NSLOT;
+        pthread_mutex_unlock(&g_ra_mu);
+        struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+        vk.vkResetCommandBuffer(g_slot[j].cb, 0);
+        for (unsigned i = 0; i < NCHUNK; i++) if (g_slot[j].x[i]) vk.vkResetCommandBuffer(g_slot[j].x[i], 0);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        pthread_mutex_lock(&g_ra_mu);
+        g_ra_ns += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec));
+        g_ra_state[j] = 2; pthread_cond_broadcast(&g_ra_cv);
+    }
+    return NULL;
+}
+static int ra_take(unsigned k) {   // 1: the slot's buffers are already reset
+    pthread_mutex_lock(&g_ra_mu);
+    while (g_ra_state[k] == 1) pthread_cond_wait(&g_ra_cv, &g_ra_mu);
+    int done = g_ra_state[k] == 2; g_ra_state[k] = 0; g_ra_hit += (uint64_t)done;
+    pthread_mutex_unlock(&g_ra_mu);
+    return done;
+}
+static void ra_ahead(unsigned j, uint64_t done) {
+    if (!VKA_ENV("DM_VK_PRERESET", 1) || g_slot[j].vf_on || !g_slot[j].fence || g_slot[j].fence > done) return;
+    if (!g_ra_up) { pthread_t t; if (pthread_create(&t, NULL, ra_main, NULL)) return; pthread_detach(t); g_ra_up = 1; }
+    pthread_mutex_lock(&g_ra_mu);
+    if (!g_ra_state[j]) { g_ra_state[j] = 1; pthread_cond_broadcast(&g_ra_cv); }
+    pthread_mutex_unlock(&g_ra_mu);
+}
 static _Atomic int g_rec_tid;   // the thread that records submissions (the replay worker, or the submitting thread inline): the pace line's thread statistics
 void vka_exec_phases(uint64_t *begin, uint64_t *prep, uint64_t *commit) { *begin = g_t_begin; *prep = g_t_prep; *commit = g_t_commit; }
 void vka_exec_begin_parts(uint64_t *slot, uint64_t *join) { *slot = g_t_slot; *join = g_t_join; }
@@ -605,12 +643,12 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     if (vka_hung()) { VRED_ONCE("GPU hang: submissions from now on run their effects without the GPU"); return; }   // no command buffer: gpb_sub_commit takes the CPU path
     { uint64_t tj0 = now_ns(); vka_mem_join_due(); g_t_join += now_ns() - tj0; }   // parts of a pool placed by parts that a range given to the GPU lies across, joined into one (vka_mem.c "Joining parts"): before anything is recorded
     g_sub_draws0 = g_stat_draws; g_sub_ops0 = g_stat_ops; g_sub_skip0 = g_stat_skipped; g_sub_t0 = now_ns(); g_n_sub++; g_rc_rec = 1; g_rcg_n = 0;
-    if (!g_pool) {
+    if (!g_pool[NSLOT - 1]) {
         VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
-        VkCommandBuffer cbs[NSLOT];
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = NSLOT};
-        if (vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_pool) || ((ai.commandPool = g_pool), vk.vkAllocateCommandBuffers(V.dev, &ai, cbs))) { VRED("submission command buffers not made"); g_pool = VK_NULL_HANDLE; return; }
-        for (int i = 0; i < NSLOT; i++) g_slot[i].cb = cbs[i];
+        for (int i = 0; i < NSLOT; i++) {
+            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+            if (vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_pool[i]) || ((ai.commandPool = g_pool[i]), vk.vkAllocateCommandBuffers(V.dev, &ai, &g_slot[i].cb))) { VRED("submission command buffers not made"); g_pool[NSLOT - 1] = VK_NULL_HANDLE; return; }
+        }
     }
     unsigned k = g_slot_i++ % NSLOT;
     // A slot whose last commit went without a timeline signal (handed over while a lower fence was parked at a GPU wait, vka_qsched.h) waits for its own fence: its
@@ -630,7 +668,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     g_ss_slotdone += now_ns() - tsd0;
     uint64_t tr0 = now_ns();
     g_cb = g_slot[k].cb;
-    uint64_t tq0 = now_ns(); vk.vkResetCommandBuffer(g_cb, 0); g_ss_rcb += now_ns() - tq0;
+    uint64_t tq0 = now_ns(); if (!ra_take(k)) vk.vkResetCommandBuffer(g_cb, 0); g_ss_rcb += now_ns() - tq0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t tq1 = now_ns(); vk.vkBeginCommandBuffer(g_cb, &bi); g_ss_bcb += now_ns() - tq1;
     uint64_t tq2 = now_ns(); vka_gbar_cb(g_cb); g_ss_gbar += now_ns() - tq2;   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
@@ -669,6 +707,8 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     // little worse than 150 (2026-11-21)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150);   // live: from the next submission
     g_nx = 0; g_chunk_d0 = g_stat_draws;
+    pthread_mutex_lock(&g_ra_mu); g_ra_first = (k + 1) % NSLOT; pthread_mutex_unlock(&g_ra_mu);
+    for (unsigned a = 1; a <= 4; a++) ra_ahead((k + a) % NSLOT, done);
     g_t_begin += now_ns() - tb0;
     if (VKA_ENV("DM_VK_SUBSTEPS", 1) && ++g_ss_win >= 300) {
         double n = (double)g_ss_win * 1e6;   // ns -> ms per submission
@@ -676,6 +716,8 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
              (unsigned long long)g_ss_win, g_ss_floor / n, g_ss_slotdone / n, g_ss_enc / n, g_ss_reset / n, g_ss_gp / n, g_ss_encstart / n, g_ss_bar / n, g_ss_draw / n);
         VLOG("submission start, reset and begin split, mean ms over %llu submissions: command buffer reset %.2f, begin %.2f, game barrier setup %.2f, timestamp block %.2f",
              (unsigned long long)g_ss_win, g_ss_rcb / n, g_ss_bcb / n, g_ss_gbar / n, g_ss_ts / n);
+        pthread_mutex_lock(&g_ra_mu); uint64_t hit = g_ra_hit, rns = g_ra_ns; g_ra_hit = 0; g_ra_ns = 0; pthread_mutex_unlock(&g_ra_mu);
+        VLOG("reset ahead: %llu of %llu submissions found their buffer reset, reset thread %.2f ms a submission", (unsigned long long)hit, (unsigned long long)g_ss_win, rns / n);
         g_ss_floor = g_ss_slotdone = g_ss_enc = g_ss_reset = g_ss_gp = g_ss_encstart = g_ss_bar = g_ss_draw = 0; g_ss_win = 0;
         g_ss_rcb = g_ss_bcb = g_ss_gbar = g_ss_ts = 0;
     }
@@ -725,7 +767,7 @@ static void chunk(void) {
     if (g_nx >= NCHUNK) return;
     if (!g_slot[k].x[g_nx]) {
         vka_enc_sync();   // the pool: not while the encoder thread records into one of its command buffers
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool[k], .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_slot[k].x[g_nx])) { g_slot[k].x[g_nx] = VK_NULL_HANDLE; g_nx = NCHUNK; return; }
     }
     VkCommandBuffer next = g_slot[k].x[g_nx++];

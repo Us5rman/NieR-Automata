@@ -367,6 +367,7 @@ void vka_rp_note_ts(void) { if (R.on && R.df) g_zs.nts++; if (g_zlog_pass && zlo
 // Game barriers (OP_BARRIER) that came with a pass open: taken inside it (DM_VK_BAR_KEEP), ended it at once, ended it later at a draw that needed it (bar_hazard)
 static uint64_t g_bar_in, g_bar_kept, g_bar_late;
 int vka_rp_on(void) { return R.on; }
+#include "vka_gslist.h"
 void vka_rp_end(void) {
     vka_rcg_close();   // DM_VK_RC_GPU: a conditional rendering begun in the pass ends in it, before the pending clears (which no render condition covers)
     if (PC.n) pc_flush();
@@ -393,6 +394,7 @@ void vka_rp_end(void) {
 
     ub_flush();          // inline uniform updates deferred during the pass: copied into placed guest RAM
     vka_tf_flush(g_cb);  // what the pass's draws captured by transform feedback: copied into the game's buffers (vka_tf.c)
+    gsl_flush();
     R.on = 0; R.dloop = 0; vka_tex_feedback(NULL, NULL, 0);   // R.dloop
     if (vka_nan_on()) vka_nan_pass(g_cb, R.cim, R.clv, R.cl0, R.nci);
 }
@@ -2970,7 +2972,7 @@ static void mdi_cpu(int indexed, uint64_t ind, uint64_t cnt, uint32_t n, uint32_
 typedef struct {
     vka_dstate *d; const p_set_rt *rt; int has_rt; const p_scissor *sc; int has_sc; const p_draw *dw; const p_draw_idx *di;   // the draw (dw / di: its own record, or the copy draw_topology made)
     uint64_t mdi; uint32_t mdi_n, mdi_st;   // an indirect-count multi-draw made whole at its first record
-    vka_shader **sh; int mesh, eq_relax, tfc; memu_ent *memu_e;   // draw_shaders
+    vka_shader **sh; int mesh, eq_relax, tfc, gsl; gsl_job gsl_j; memu_ent *memu_e;   // draw_shaders
     int prim, expand; VkPrimitiveTopology topo; uint64_t ind; uint32_t inst; p_draw *dwc; p_draw_idx *dic;   // draw_topology
     vka_layout *lay; vka_gkey *k; const vka_shader *fs;   // the pipeline layout, the pipeline key and the pixel shader (draw_key)
     VkPipeline p; int icand, ijoin, istart; VkBuffer i_ib; VkDeviceSize i_io; VkIndexType i_it; int64_t i_d; vka_span i_aa; uint32_t fbl_seen;   // draw_bind
@@ -3050,6 +3052,10 @@ DRAW_STEP int draw_shaders(draw_st *c) {
     // DM_VK_DRAW_SKIP_KEY=<pixel or mesh shader key>,... (diagnostic): the draws of those pixel shaders (mesh draws: of those mesh shaders, above) are not drawn (their pass still opens and clears), to see a pass's share of the picture
     { const char *sk = VKA_ENV_STR("DM_VK_DRAW_SKIP_KEY");
       if (sk && sh[1]) { char hex[17]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)sh[1]->key); if (strstr(sk, hex)) { g_skipped++; return 0; } } }
+    c->gsl = 0;
+    if (VKA_ENV("DM_VK_GS_LIST", 0) && !mesh && !tfc && !d->rast_discard && !g_fs_sub && !g_pp_side && sh[2] && dw == NULL && di && di->prim == NVN_DRAW_PRIMITIVE_TRIANGLES &&
+        (sh[2]->key == 0x137b54dc5462e5bbull || sh[2]->key == 0x4a2b0df808307d63ull || sh[2]->key == 0x5dc6fcf19e502bf2ull || sh[2]->key == 0x636a45f7fa065f43ull) &&
+        !sh[3] && !sh[4] && gsl_prepare(d, di, &c->gsl_j)) { sh[2] = NULL; c->gsl = 1; }
     if (d->poly.cull == NVN_FACE_FRONT_AND_BACK && !d->rast_discard) { vka_rtlog_skip(rt, has_rt, d, "not drawn: both faces culled"); return 0; }
     c->mesh = mesh; c->memu_e = memu_e; c->eq_relax = eq_relax; c->tfc = tfc;
     return 1;
@@ -3163,6 +3169,7 @@ DRAW_STEP int draw_pass_prepare(draw_st *c) {
     if (vka_rs_on()) rs_fetch_fix(sh, d);   // DM_RES_SCALE: a shader that fetches by pixel sees its 2D textures at one scale
     if (VKA_ENV("DM_VK_GS_DROP", 0) && sh[2]) return 0;   // DM_VK_GS_DROP=1: measurement only, skips draws with a geometry shader
     if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
+    if (GSL.n && ((di && di->ind) || (dw && dw->ind) || mdi_n)) vka_rp_end();
     ubs_tick();   // DM_VK_UB_STATS
     if (R.on && UB.q.n && ub_hazard(d, sh, mesh, dw, di, mdi_n, mdi_st)) vka_rp_end();   // bounded draw ranges
     // reuse the attachment comparison and depth scan if the pass stays open
@@ -3575,6 +3582,7 @@ static __attribute__((noinline, cold)) void draw_log(draw_st *c) {
 // The draw command: through compute, mesh tasks, expanded indices, direct, indirect, indirect-count, or as the next object of an instanced run
 DRAW_STEP void draw_emit(draw_st *c) {
     vka_dstate *d = c->d; const p_set_rt *rt = c->rt; int has_rt = c->has_rt; const p_scissor *sc = c->sc; int has_sc = c->has_sc; const p_draw *dw = c->dw; const p_draw_idx *di = c->di; vka_shader **sh = c->sh; int mesh = c->mesh; memu_ent *memu_e = c->memu_e; int expand = c->expand; uint64_t ind = c->ind; uint32_t inst = c->inst; uint64_t mdi = c->mdi; uint32_t mdi_n = c->mdi_n; uint32_t mdi_st = c->mdi_st; int tfc = c->tfc; int restart = c->restart; VkPipeline p = c->p; vka_layout *lay = c->lay; int icand = c->icand; int ijoin = c->ijoin; int istart = c->istart; VkBuffer i_ib = c->i_ib; VkDeviceSize i_io = c->i_io; VkIndexType i_it = c->i_it; int64_t i_d = c->i_d; vka_span i_aa = c->i_aa;
+    if (c->gsl) gsl_queue(&c->gsl_j);
     vka_oq_draw();   // counting samples passed: the pass's first draw (or the first after a report, a reset or a clear) begins an occlusion query
 
     PT(7);

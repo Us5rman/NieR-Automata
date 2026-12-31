@@ -1,0 +1,30 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint src[]; };
+layout(set = 0, binding = 1, std430) buffer Count { uint count[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer List { uint list[]; };
+layout(push_constant) uniform P {
+    uint tris;
+    uint first;
+    int base_vertex;
+    uint index16;
+    uint count_word;
+    uint list_word;
+};
+
+uint fetch(uint i) {
+    i += first;
+    uint v = index16 != 0u ? bitfieldExtract(src[i >> 1], int((i & 1u) * 16u), 16) : src[i];
+    return uint(int(v) + base_vertex);
+}
+
+void main() {
+    uint start = gl_WorkGroupID.x * 64u;
+    if (gl_LocalInvocationIndex == 0u) {
+        uint n = min(tris - start, 64u);
+        uint at = atomicAdd(count[count_word], n * 3u);
+        for (uint t = 0u; t < n; t++)
+            for (uint k = 0u; k < 3u; k++)
+                list[list_word + at + t * 3u + k] = fetch((start + t) * 3u + k);
+    }
+}

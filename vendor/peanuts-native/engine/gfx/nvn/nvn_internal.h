@@ -93,6 +93,7 @@ NVNboolean h_nvnMemoryPoolInitialize(NVNmemoryPool *p, const NVNmemoryPoolBuilde
 void h_nvnMemoryPoolFinalize(NVNmemoryPool *p);
 extern int g_log;                                        // nvn_slots.c: DM_NVN_LOG (OLOG)
 extern nvn_slot_t nvn_slot[NVN_NFUNC];                   // nvn_slots.c: the slot table the thunks read
+extern int nvn_prof_on;                                // nvn_slots.c: DM_NVN_PROF is set
 extern void *nvn_real[NVN_NFUNC];                        // nvn_slots.c: DM_NVN_PROF
 extern _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC];       // nvn_slots.c: DM_NVN_PROF
 int nvn_counting(void);                                  // nvn_slots.c: whether the counting thunks are in use

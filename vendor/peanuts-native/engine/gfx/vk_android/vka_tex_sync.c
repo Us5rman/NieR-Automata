@@ -611,9 +611,25 @@ void gpb_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
     }
     pthread_mutex_unlock(&g_tmu);
 }
+static void mali_read_done_writes(void) {
+    if (!V.mali_staging) return;
+    uint64_t done = vka_done();
+    pthread_mutex_lock(&g_tmu);
+    size_t n = 0;
+    for (int i = 0; i < g_ngw; i++) if (g_gw[i].fence && g_gw[i].fence <= done && g_gw[i].hi > g_gw[i].lo) n++;
+    typedef struct { uint64_t lo, hi; } mali_range;
+    mali_range *r = n ? malloc(n * sizeof *r) : NULL;
+    if (n && !r) { pthread_mutex_unlock(&g_tmu); VRED_ONCE("Mali staging readback range allocation failed"); return; }
+    size_t k = 0;
+    for (int i = 0; i < g_ngw; i++) if (g_gw[i].fence && g_gw[i].fence <= done && g_gw[i].hi > g_gw[i].lo) r[k++] = (mali_range){g_gw[i].lo, g_gw[i].hi};
+    pthread_mutex_unlock(&g_tmu);
+    for (size_t i = 0; i < k; i++) vka_mali_sync_from_gpu(r[i].lo, r[i].hi - r[i].lo);
+    free(r);
+}
 void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {   // image retirement covers the recording submission
     bindless_init();
     nvn_pool_use(1);   // the re-uploads below read guest storage: no pool is finalized (and unmapped) under them. Taken before g_tmu, as write_tex does
+    mali_read_done_writes();
     pthread_mutex_lock(&g_tmu);
     g_recorded_fence = vto_retire_fence(g_recorded_fence, fence);   // before draining writes or releasing the table lock; never move back on another queue
     pfb_consume_locked();   // the texture IDs read through the pool in submissions done: their images stamped used, null slots written again with their images ("Texture pool reads")

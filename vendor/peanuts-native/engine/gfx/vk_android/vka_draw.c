@@ -69,7 +69,7 @@ dm_mod_vp_adjust_t *vka_vp_adjust_get(void) { return &vka_vp_adjust; }   // the 
 void vka_draw_force(int on) { g_force_draws = on; }
 static int draws_on(void) {
     int env = VKA_ENV("DM_VK_DRAW", -1); if (env > 0) env = 1;
-    int on = g_force_draws || (env >= 0 ? env : (V.placed || V.fd_alias));
+    int on = g_force_draws || (env >= 0 ? env : (V.placed || V.fd_alias || V.mali_staging));
     if (!on) VRED_ONCE("draws and dispatches are off (%s): their records are skipped; events, counters and fences still signal", env == 0 ? "DM_VK_DRAW=0" : "no placed guest memory, so the GPU would see no pool; DM_VK_DRAW=1 turns them on");
     return on;
 }
@@ -1029,9 +1029,13 @@ static void ubs_tick(void) {
          g_ubs_ov_calls / nf, g_ubs_ov_scan / nf);
     g_ubs_n = g_ubs_bytes = g_ubs_memo = g_ubs_place = g_ubs_copy = g_ubs_ov_calls = g_ubs_ov_scan = g_ubs_inc = g_ubs_hz_skip = 0; memset(g_ubs_b, 0, sizeof g_ubs_b); t0 = now; f0 = f;
 }
+static void mali_upload_read(uint64_t addr, uint64_t size) {
+    if (V.mali_staging && size && !vka_tex_gw_since(addr, size, 0)) vka_mali_sync_to_gpu(addr, size);
+}
 // A uniform buffer: bound in place when Vulkan's offset alignment allows (and no inline update is deferred over it in the open pass), else a scratch copy
 static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     if (!size || size > V.ub_range) size = size ? V.ub_range : 65536 < V.ub_range ? 65536 : V.ub_range;
+    mali_upload_read(addr, size);
     VkBuffer b; VkDeviceSize o;
     uint64_t run = vka_gpu_addr_run(addr, size, &b, &o);   // resolve virtual pool UBOs
     if (UB.q.n && ub_overlaps(addr, run ? run : size)) {
@@ -1275,6 +1279,7 @@ static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     uint64_t want = size;   // the declared size: the sparse window below
     if (VKA_ENV("DM_VK_SB_UNBOUNDED", 1)) size = 0;
     uint64_t run = vka_gpu_addr_run(addr, size ? size : V.sb_range, &b, &o);
+    mali_upload_read(addr, run < (size ? size : V.sb_range) ? run : (size ? size : V.sb_range));
     // a range of a virtual pool across several runs of physical memory, as one sparse buffer. Only an address that is in a virtual pool: any other buffer keeps the
     // first run (or, not placed, is counted below), so games without virtual pools bind as before (nvn_sparse_run is 0 at once while no virtual pool exists)
     uint64_t ph;
@@ -1591,6 +1596,7 @@ static VkBufferView tbuf_view(const vka_shader *sh, int tid, const vka_res *r, i
         static _Atomic int nm; if (!(r->flags & VKA_RF_DYN) && atomic_fetch_add(&nm, 1) < 8) { char why[320]; vka_tex_id_desc(tid, why, sizeof why);
             VRED("shader %016llx binding %u: texture ID %d is not a buffer texture this device can bind as a %s texel buffer: it reads as an empty one (%s)", (unsigned long long)sh->key, r->binding, tid, storage ? "storage" : "uniform", why); }
         return VK_NULL_HANDLE; }
+    mali_upload_read(addr, bytes);
     VkBuffer b; VkDeviceSize o; uint64_t run = vka_gpu_addr_run(addr, bytes, &b, &o);   // virtual pool texel buffers
     uint32_t al = (uint32_t)V.props.limits.minTexelBufferOffsetAlignment; if (!al) al = 1;
     if (VKA_ENV("DM_VK_TBUF_LOG", 0)) {   // DM_VK_TBUF_LOG=<lines> (diagnostic, live): each texel buffer binding as it is resolved: where, how large, its view format and texel size, in place or copied, its first words
@@ -2428,7 +2434,7 @@ static void vin_bind(const vka_dstate *d) {
     for (uint32_t st = 0; st < 16; st++) if (VI.used >> st & 1) {   // each stream at its address, as far as it is bound and placed
         VkBuffer b = g_zero.buf; VkDeviceSize o = g_zero.off, sz = 65536;
         uint64_t addr = d->vbuf[st].address, size = d->vbuf[st].size;
-        if (addr && size) { VkBuffer cb; VkDeviceSize co; uint64_t run;   // a zero-size binding reads zeros (as Maxwell and nvn_mtl.m)
+        if (addr && size) { mali_upload_read(addr, size); VkBuffer cb; VkDeviceSize co; uint64_t run;   // a zero-size binding reads zeros (as Maxwell and nvn_mtl.m)
                     if (VRC[st].addr == addr && VRC[st].size == size && vka_gmem_gen_eq(VRC[st].gen, vg)) { cb = VRC[st].buf; co = VRC[st].off; run = size; }
                     else { run = vka_gpu_addr_run(addr, size, &cb, &co); VRC[st] = run == size ? (typeof(VRC[0])){addr, size, vg, cb, co} : (typeof(VRC[0])){0}; }
                     if (run) { b = cb; o = co; sz = run; } else { UNPLACED(UNP_VERTEX, addr); VRED_ONCE("vertex stream at %#llx is not in placed guest RAM: it reads zeros", (unsigned long long)addr); } }   // counted
@@ -2955,6 +2961,7 @@ int vka_mdi_gpu(int indexed, int prim, uint32_t n, uint32_t stride) {   // bound
 }
 // The multi-draw's records and its count, each in one buffer range: the GPU reads the count and at most n records from them
 static int mdi_ranges(uint64_t ind, uint64_t cnt, uint32_t n, uint32_t st, uint32_t rec, VkBuffer *b, VkDeviceSize *o, VkBuffer *cb, VkDeviceSize *co) {
+    mali_upload_read(ind, vkdi_arg_span(n, st, rec)); mali_upload_read(cnt, 4);
     return vka_gpu_addr(ind, vkdi_arg_span(n, st, rec), b, o) && !(*o & 3) && vka_gpu_addr(cnt, 4, cb, co) && !(*co & 3);   // bounded draw ranges + virtual pools
 }
 // They are not: the count as the CPU reads it now (as before), a draw per record below it
@@ -2962,7 +2969,7 @@ static void mdi_cpu(int indexed, uint64_t ind, uint64_t cnt, uint32_t n, uint32_
     uint32_t c = 0; if (!cpu_read(cnt, &c, 4)) return;
     VRED_ONCE("indirect-count multi-draw whose records or count are not one buffer range each: its count read on the CPU at replay");
     for (uint32_t i = 0; i < c && i < n; i++) {
-        VkBuffer b; VkDeviceSize o; if (!vka_gpu_addr(ind + (uint64_t)i * st, indexed ? 20 : 16, &b, &o) || (o & 3)) continue;   // virtual pools
+        VkBuffer b; VkDeviceSize o; mali_upload_read(ind + (uint64_t)i * st, indexed ? 20 : 16); if (!vka_gpu_addr(ind + (uint64_t)i * st, indexed ? 20 : 16, &b, &o) || (o & 3)) continue;   // virtual pools
         if (indexed) vk.vkCmdDrawIndexedIndirect(g_cb, b, o, 1, 20); else vk.vkCmdDrawIndirect(g_cb, b, o, 1, 16);
     }
 }
@@ -3590,6 +3597,7 @@ DRAW_STEP void draw_emit(draw_st *c) {
     } else if (mesh) {   // count workgroups of the task shader, or of the mesh shader without one (the device's limit per dimension: maxTaskWorkGroupCount / maxMeshWorkGroupCount, 65535 on the Adreno 840)
         if (ind) {
             VkBuffer b; VkDeviceSize o;
+            mali_upload_read(ind, 12);
             if (!vka_mdx_args(ind, &b, &o)) SKIPU(UNP_INDIRECT, ind, /* counted */ "indirect mesh draw record at %#llx not in placed guest RAM, or its {count, 1, 1} copy not made: skipped", (unsigned long long)ind);
             if (vk.vkCmdDrawMeshTasksIndirectEXT) vk.vkCmdDrawMeshTasksIndirectEXT(g_cb, b, o, 1, 12);
             else SKIPD(VKS_FEATURE, "vkCmdDrawMeshTasksIndirectEXT not available: skipped");
@@ -3618,7 +3626,7 @@ DRAW_STEP void draw_emit(draw_st *c) {
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co;
                    VRED_ONCE("indirect draws: outside vertex shaders, the driver segment's base instance (c0 + 0x644) reads the record's, not the GPU's");
                    if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 16, &b, &o, &cb, &co)) vk.vkCmdDrawIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(0, ind, mdi, mdi_n, mdi_st); }
-                   else { if (!vka_gpu_addr(ind, 16, &b, &o) || (o & 3)) SKIPU(UNP_INDIRECT, ind, /* counted + virtual pools */ "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
+                   else { mali_upload_read(ind, 16); if (!vka_gpu_addr(ind, 16, &b, &o) || (o & 3)) SKIPU(UNP_INDIRECT, ind, /* counted + virtual pools */ "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
                           vk.vkCmdDrawIndirect(g_cb, b, o, 1, 16); } }
         else { if (tfc) vka_tf_begin(g_cb); vk.vkCmdDraw(g_cb, (uint32_t)dw->count, inst, (uint32_t)dw->first, binst); if (tfc) vka_tf_end(g_cb); }   // tfc: the transform feedback capture around it (vka_tf.c)
     } else {
@@ -3641,6 +3649,7 @@ DRAW_STEP void draw_emit(draw_st *c) {
             ijoin = 0; ib = i_ib; io = i_io; it = i_it;
         } else if (icand) { ib = i_ib; io = i_io; it = i_it; }   // inst_ib checked the direct draw's entire range
         else {
+            mali_upload_read(di->ibuf, ibytes);
             uint64_t run = vka_gpu_addr_run(di->ibuf, ind ? UINT64_MAX : ibytes, &ib, &io);   // bounded index range
             ibytes = vkdi_index_span(run, (unsigned)isz, (uint32_t)di->count, ind != 0);
             if (!ibytes || io % isz) SKIPU(UNP_INDEX, di->ibuf, "index buffer at %#llx has no aligned, fully placed index range: skipped", (unsigned long long)di->ibuf);
@@ -3648,7 +3657,7 @@ DRAW_STEP void draw_emit(draw_st *c) {
         ib_bind(ib, io, ibytes, it);
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co;
                    if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(1, ind, mdi, mdi_n, mdi_st); }
-                   else { if (!vka_gpu_addr(ind, 20, &b, &o) || (o & 3)) SKIPU(UNP_INDIRECT, ind, /* counted + virtual pools */ "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
+                   else { mali_upload_read(ind, 20); if (!vka_gpu_addr(ind, 20, &b, &o) || (o & 3)) SKIPU(UNP_INDIRECT, ind, /* counted + virtual pools */ "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
                           vk.vkCmdDrawIndexedIndirect(g_cb, b, o, 1, 20); } }
         else if (istart) {   // the run's first draw: indirect, its instance count raised by the draws that join
             RUN.args[0] = (uint32_t)di->count; RUN.args[1] = 1; RUN.args[2] = 0; RUN.args[3] = (uint32_t)di->base_vertex; RUN.args[4] = 0;
@@ -4073,7 +4082,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     vka_rw_pre(g_cb);   // DM_VK_RANGE_WATCH
     vka_rcg_begin();   // DM_VK_RC_GPU: under the render condition the GPU decides (ended after the dispatch by vka_exec.c)
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-    if (dp->ind) vk.vkCmdDispatchIndirect(g_cb, ib, io);
+    if (dp->ind) { mali_upload_read(dp->ind, 12); vk.vkCmdDispatchIndirect(g_cb, ib, io); }
     else if (dp->x > 0 && dp->y > 0 && dp->z > 0) {
         if (sb && (uint64_t)dp->x * dp->y * dp->z > ns) spill_dispatch((uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z, ns);
         else vk.vkCmdDispatch(g_cb, (uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z);

@@ -878,6 +878,7 @@ void gpb_drain(void) { vka_pso_pause(1); vka_pso_save(1); gpb_present_flush(); g
 
 // ---------- Buffers ----------
 static void buf_copy(uint64_t src, uint64_t dst, uint64_t n) {
+    if (V.mali_staging && !vka_tex_gw_since(src, n, 0)) vka_mali_sync_to_gpu(src, n);
     vka_tex_gw_copy(src, dst, n);
     while (n) {
         VkBuffer sb, db; VkDeviceSize so, dof;
@@ -1253,6 +1254,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     uint64_t span = img * (size_t)(nz - 1) + row * (rows - 1) + (size_t)((c->r.width + f->bw - 1) / f->bw) * f->bpb;
     VkBuffer b; VkDeviceSize o;
     if (!vka_gpu_addr(c->src, span, &b, &o)) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("%s at %#llx (%llu bytes) is not in placed guest RAM", to_tex ? "buffer → texture copy source" : "texture → buffer copy destination", (unsigned long long)c->src, (unsigned long long)span); return; }   // resolve virtual pool buffers
+    if (to_tex && V.mali_staging && !vka_tex_gw_since(c->src, span, 0)) vka_mali_sync_to_gpu(c->src, span);
     vka_span s = {0}; VkDeviceSize al = asp == VK_IMAGE_ASPECT_COLOR_BIT ? (f->bpb % 4 == 0 ? f->bpb : f->bpb % 2 == 0 ? 2 * f->bpb : 4 * f->bpb) : 4;   // a whole block and a multiple of 4
     int bounce = o % al != 0 || (img % row) != 0;   // Vulkan wants block-aligned offsets and layers a whole number of rows apart
     if (bounce) {

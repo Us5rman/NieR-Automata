@@ -67,7 +67,7 @@ static void logq_flush(void) {
 static void fb_placed(uintptr_t lo, uintptr_t hi);           // File-backed pools (below): a placement took [lo, hi) from the file
 static void fb_gone(uintptr_t lo, uintptr_t hi, int back);   // a pool's range finalized (back 1: its pieces go back to anonymous memory) or released (0: dropped)
 typedef struct { uintptr_t lo, hi; VkDeviceMemory mem; VkBuffer buf; VkDeviceAddress bda; int refs, fd_alias;
-                 VkDeviceSize boff; } seg_t;   // boff, the offset of lo in buf: 0 in the table; a lookup's answer for a segment with holes is the part between two holes (lookup)
+                 VkDeviceSize boff; void *mali_mapped; VkDeviceSize mali_mem_size; int mali_coherent; } seg_t;   // boff, the offset of lo in buf: 0 in the table; a lookup's answer for a segment with holes is the part between two holes (lookup)
 static seg_t *g_sg; static int g_nsg, g_sgcap;   // sorted by lo, disjoint
 // Bumped (under g_rw for writing) whenever a segment comes or goes: the replay's per-thread lookup cache (vka_addr, vka_addr_run) holds while it stands
 static _Atomic uint64_t g_sg_gen = 1;
@@ -542,6 +542,39 @@ static int place(uintptr_t lo, uintptr_t hi, VkDeviceSize *grow) {
         pthread_rwlock_wrlock(&g_rw); int room = sg_room(); pthread_rwlock_unlock(&g_rw);
         if (!room) { VRED("pool memory %#lx+%#llx: no memory for the segment table: not placed", (unsigned long)lo, (unsigned long long)n); return 0; }
     }
+    if (V.mali_staging) {
+        if (!(s.buf = seg_buffer(n))) return 0;
+        VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, s.buf, &mr);
+        uint32_t mt = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        if (mt == UINT32_MAX) mt = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+        if (mt == UINT32_MAX) { vk.vkDestroyBuffer(V.dev, s.buf, NULL); return 0; }
+        VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = V.bda ? &af : NULL, .allocationSize = mr.size, .memoryTypeIndex = mt};
+        r = vk.vkAllocateMemory(V.dev, &ai, NULL, &s.mem);
+        if (r) { vk.vkDestroyBuffer(V.dev, s.buf, NULL); return 0; }
+        r = vk.vkBindBufferMemory(V.dev, s.buf, s.mem, 0);
+        if (r) { vk.vkDestroyBuffer(V.dev, s.buf, NULL); vk.vkFreeMemory(V.dev, s.mem, NULL); return 0; }
+        void *mapped = NULL;
+        r = vk.vkMapMemory(V.dev, s.mem, 0, VK_WHOLE_SIZE, 0, &mapped);
+        if (r || !mapped) { vk.vkDestroyBuffer(V.dev, s.buf, NULL); vk.vkFreeMemory(V.dev, s.mem, NULL); return 0; }
+        s.mali_mapped = mapped;
+        s.mali_mem_size = mr.size;
+        s.mali_coherent = !!(V.memp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mr.size < n) { vk.vkUnmapMemory(V.dev, s.mem); vk.vkDestroyBuffer(V.dev, s.buf, NULL); vk.vkFreeMemory(V.dev, s.mem, NULL); return 0; }
+        dm_guest_read_mapped(mapped, lo, (size_t)n);
+        if (!s.mali_coherent) {
+            VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s.mem, .offset = 0, .size = VK_WHOLE_SIZE};
+            r = vk.vkFlushMappedMemoryRanges(V.dev, 1, &range);
+            if (r) { vk.vkUnmapMemory(V.dev, s.mem); vk.vkDestroyBuffer(V.dev, s.buf, NULL); vk.vkFreeMemory(V.dev, s.mem, NULL); return 0; }
+        }
+        if (V.bda) { VkBufferDeviceAddressInfo bai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = s.buf}; s.bda = vk.vkGetBufferDeviceAddress(V.dev, &bai); }
+        pthread_rwlock_wrlock(&g_rw);
+        if (!sg_insert(&s)) { pthread_rwlock_unlock(&g_rw); vk.vkUnmapMemory(V.dev, s.mem); vk.vkDestroyBuffer(V.dev, s.buf, NULL); vk.vkFreeMemory(V.dev, s.mem, NULL); return 0; }
+        g_placed_bytes += n; if (g_placed_bytes > g_placed_peak) g_placed_peak = g_placed_bytes; t_place_bytes += n;
+        pthread_rwlock_unlock(&g_rw);
+        vka_mem_grew(n);
+        return 1;
+    }
     if (V.fd_alias) {
         fd_alias_gpu_probe();
         r = vka_fd_create(&vk, V.pd, V.dev, &V.memp, n, V.bda, &exported);
@@ -666,7 +699,7 @@ static int detach(int i, segvec *v) {   // caller holds g_pl, and g_rw for writi
 _Atomic uint32_t vka_seg_gen;   // bumped whenever a segment's buffer is destroyed: views made over segment buffers (vka_tbuf.c) are made again
 static void seg_free(const seg_t *s, int waited, uint64_t fence) {
     atomic_fetch_add(&vka_seg_gen, 1);
-    if (waited) { if (s->fd_alias) vk.vkUnmapMemory(V.dev, s->mem); vk.vkDestroyBuffer(V.dev, s->buf, NULL); vk.vkFreeMemory(V.dev, s->mem, NULL); return; }
+    if (waited) { if (s->mali_mapped || s->fd_alias) vk.vkUnmapMemory(V.dev, s->mem); vk.vkDestroyBuffer(V.dev, s->buf, NULL); vk.vkFreeMemory(V.dev, s->mem, NULL); return; }
     static _Atomic int nk; if (atomic_fetch_add(&nk, 1) < 8) VRED("giving back pool memory %#lx+%#zx: the GPU is not known to be done with it (fence %llu%s): its Vulkan memory is kept, not freed",
                                                                (unsigned long)s->lo, (size_t)(s->hi - s->lo), (unsigned long long)fence, vka_hung() ? ", GPU hang" : " not reached in the hang time");
 }
@@ -753,6 +786,7 @@ static void unplace(const seg_t *sp) {
     uint64_t fw0 = mono_ns();
     int waited = defer ? 0 : (vka_wait_done(fence, vka_hang_ns()) && !vka_hung());
     atomic_fetch_add_explicit(&g_pg.gb_fence_ns, mono_ns() - fw0, memory_order_relaxed);
+    if (s.mali_mapped) { seg_free(&s, waited, fence); return; }
     // copy overlapping holes before nvn_dirty_hold (avoid g_rw under g_slot_mu), then hold the dirty tracker after vka_wait_done so unplace cannot snapshot or restore a stale PROT_READ (#1444)
     vkh_range *h = NULL; int nh = 0;
     if (atomic_load(&g_nhole)) { pthread_rwlock_rdlock(&g_rw); nh = holes_copy(s.lo, s.hi, &h); pthread_rwlock_unlock(&g_rw); }
@@ -1392,7 +1426,46 @@ static uint64_t part_gran(void) {
     if (v < 0) { v = (int64_t)16 << 20; uintptr_t al = pg_align(); v = (v + (int64_t)al - 1) & ~(int64_t)(al - 1); }
     return (uint64_t)v;
 }
-static int can_place(uint64_t size) { return size && vka_ok() && placed_on() && (V.placed || V.fd_alias); }
+static int can_place(uint64_t size) { return size && vka_ok() && placed_on() && (V.placed || V.fd_alias || V.mali_staging); }
+static VkResult mali_cache_range(const seg_t *s, VkDeviceSize off, VkDeviceSize size, int invalidate) {
+    if (s->mali_coherent || !size) return VK_SUCCESS;
+    VkDeviceSize atom = V.props.limits.nonCoherentAtomSize;
+    if (!atom) atom = 1;
+    VkDeviceSize lo = off - off % atom, end = off + size;
+    if (end < off || end > s->mali_mem_size) end = s->mali_mem_size;
+    if (end < s->mali_mem_size) end = (end + atom - 1) / atom * atom;
+    if (end > s->mali_mem_size) end = s->mali_mem_size;
+    VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = s->mem, .offset = lo,
+        .size = end == s->mali_mem_size ? VK_WHOLE_SIZE : end - lo};
+    return invalidate ? vk.vkInvalidateMappedMemoryRanges(V.dev, 1, &range) : vk.vkFlushMappedMemoryRanges(V.dev, 1, &range);
+}
+static void mali_sync(uint64_t addr, uint64_t size, int to_gpu) {
+    if (!V.mali_staging || !size || size > UINTPTR_MAX - (uintptr_t)addr) return;
+    uintptr_t cur = (uintptr_t)addr, end = cur + (uintptr_t)size;
+    pthread_rwlock_rdlock(&g_rw);
+    while (cur < end) {
+        int i = sg_find(cur);
+        if (i < 0 || cur >= g_sg[i].hi) break;
+        seg_t *s = &g_sg[i];
+        if (!s->mali_mapped) break;
+        uintptr_t stop = end < s->hi ? end : s->hi;
+        VkDeviceSize off = cur - s->lo, n = stop - cur;
+        if (to_gpu) {
+            dm_guest_read_mapped((uint8_t *)s->mali_mapped + off, cur, (size_t)n);
+            VkResult r = mali_cache_range(s, off, n, 0);
+            if (r) VRED_ONCE("Mali staging cache flush failed (%d)", r);
+        } else {
+            VkResult r = mali_cache_range(s, off, n, 1);
+            if (r) { VRED_ONCE("Mali staging cache invalidate failed (%d)", r); cur = stop; continue; }
+            dm_guest_write_prepare((void *)cur, (size_t)n);
+            memcpy((void *)cur, (const uint8_t *)s->mali_mapped + off, (size_t)n);
+        }
+        cur = stop;
+    }
+    pthread_rwlock_unlock(&g_rw);
+}
+void vka_mali_sync_to_gpu(uint64_t addr, uint64_t size) { mali_sync(addr, size, 1); }
+void vka_mali_sync_from_gpu(uint64_t addr, uint64_t size) { mali_sync(addr, size, 0); }
 // Place [mem, mem+size) (page aligned out): its segments into *l (which may list some already: they take no second reference). Caller holds g_pl. *lg: the placed total
 // crossed a 256 MiB step since the last line (*tot). *mine: the bytes this call placed
 static int place_pool(uintptr_t mem, uint64_t size, seglist *l, int *lg, uint64_t *tot, uint64_t *mine_out) {
@@ -1748,6 +1821,7 @@ void gpb_pool_del(const void *mem) {
 // their bytes. Caller holds g_pl, on the replay thread at a submission's start with the queue idle (vka_mem_join_due). 1 = joined, 0 = not (the parts as they were)
 static void join_finish(seg_t *sp, seg_t *old, int cnt, seglist *l);
 static int join(int k0, int k1, seglist *l) {
+    if (V.mali_staging) return 0;
     uintptr_t lo = g_sg[k0].lo, hi = g_sg[k1].hi; size_t n = hi - lo; int cnt = k1 - k0 + 1;
     seg_t s = {lo, hi, .refs = 1}; VkMemoryRequirements mr; VkResult r; void *p = NULL;
     if (!(s.buf = seg_buffer(n))) return 0;
@@ -2088,6 +2162,7 @@ static int maps_scan(mscan *o, int nseg, uintptr_t glo, uintptr_t ghi, vkmb_hist
 // back under them, so the bytes the CPU has there (the host's pages: what the game wrote since it mapped them again, nothing where they are still given back) are
 // kept aside first and written into the memory after, zeros where the CPU had no access. 0 as well when the holes' protections could not be read or there is no memory for their bytes (the segment and its holes as they were)
 static int compact(uintptr_t lo, uintptr_t hi) {
+    if (V.mali_staging) return 0;
     int k = sg_find(lo); if (k < 0 || g_sg[k].lo != lo || g_sg[k].hi != hi) return 0;   // given back (or placed again) since the scan
     // An exported alias (vka_fd_alias.h) is the host's own mmap of the memory's fd, and the driver's map of it lives elsewhere: unmap_placed would take that map
     // down and a placed map is not what the alias is (on a driver without placed maps it lands elsewhere and the host stops). The maps thread never picks one

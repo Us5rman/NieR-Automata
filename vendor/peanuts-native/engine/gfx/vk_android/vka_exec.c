@@ -555,6 +555,7 @@ void vka_exec_stall_parts(void) {
 static uint64_t g_t_begin, g_t_prep, g_t_commit, g_t_slot, g_t_join;
 // Submission start, step by step (DM_VK_SUBSTEPS, log only): ns summed over a window of submissions, printed every 300
 static uint64_t g_ss_floor, g_ss_slotdone, g_ss_enc, g_ss_reset, g_ss_gp, g_ss_encstart, g_ss_bar, g_ss_draw; static uint64_t g_ss_win;
+static uint64_t g_ss_rcb, g_ss_bcb, g_ss_gbar, g_ss_ts;   // inside reset and begin (DM_VK_SUBSTEPS)
 static _Atomic int g_rec_tid;   // the thread that records submissions (the replay worker, or the submitting thread inline): the pace line's thread statistics
 void vka_exec_phases(uint64_t *begin, uint64_t *prep, uint64_t *commit) { *begin = g_t_begin; *prep = g_t_prep; *commit = g_t_commit; }
 void vka_exec_begin_parts(uint64_t *slot, uint64_t *join) { *slot = g_t_slot; *join = g_t_join; }
@@ -629,10 +630,11 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     g_ss_slotdone += now_ns() - tsd0;
     uint64_t tr0 = now_ns();
     g_cb = g_slot[k].cb;
-    vk.vkResetCommandBuffer(g_cb, 0);
+    uint64_t tq0 = now_ns(); vk.vkResetCommandBuffer(g_cb, 0); g_ss_rcb += now_ns() - tq0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vk.vkBeginCommandBuffer(g_cb, &bi);
-    vka_gbar_cb(g_cb);   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
+    uint64_t tq1 = now_ns(); vk.vkBeginCommandBuffer(g_cb, &bi); g_ss_bcb += now_ns() - tq1;
+    uint64_t tq2 = now_ns(); vka_gbar_cb(g_cb); g_ss_gbar += now_ns() - tq2;   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
+    uint64_t tq3 = now_ns();
     if (ts_init()) {
         qf.reset(g_cb, g_qp, k * QPS, QPS); qf.write(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, k * QPS);
         // The frame the GPU time goes to (gpb_gpu_ms: the frame step's GPU cost, the [longframe] lines, the GPU clock floor, the ADPF reports) is the frame the game
@@ -648,6 +650,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
         }
         if (g_sqp) qf.reset(g_cb, g_sqp, (uint32_t)g_sq_base, SEGQ);
     }
+    g_ss_ts += now_ns() - tq3;
     g_ss_reset += now_ns() - tr0;
     uint64_t te0 = now_ns(); vka_enc_sync(); g_ss_enc += now_ns() - te0;   // the encoder wait that vka_enc_start makes first
     uint64_t tg0 = now_ns(); vka_gp_sub_begin(g_cb, g_frame); g_ss_gp += now_ns() - tg0;
@@ -671,7 +674,10 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
         double n = (double)g_ss_win * 1e6;   // ns -> ms per submission
         VLOG("submission start steps, mean ms over %llu submissions: gpu floor %.2f, slot done and save %.2f, encoder sync %.2f, reset and begin %.2f, gp begin %.2f, encoder start %.2f, barrier %.2f, draw setup %.2f",
              (unsigned long long)g_ss_win, g_ss_floor / n, g_ss_slotdone / n, g_ss_enc / n, g_ss_reset / n, g_ss_gp / n, g_ss_encstart / n, g_ss_bar / n, g_ss_draw / n);
+        VLOG("submission start, reset and begin split, mean ms over %llu submissions: command buffer reset %.2f, begin %.2f, game barrier setup %.2f, timestamp block %.2f",
+             (unsigned long long)g_ss_win, g_ss_rcb / n, g_ss_bcb / n, g_ss_gbar / n, g_ss_ts / n);
         g_ss_floor = g_ss_slotdone = g_ss_enc = g_ss_reset = g_ss_gp = g_ss_encstart = g_ss_bar = g_ss_draw = 0; g_ss_win = 0;
+        g_ss_rcb = g_ss_bcb = g_ss_gbar = g_ss_ts = 0;
     }
 }
 

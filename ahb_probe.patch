@@ -1,0 +1,27 @@
+diff --git a/vendor/peanuts-native/engine/gfx/vk_android/vka_dev.c b/vendor/peanuts-native/engine/gfx/vk_android/vka_dev.c
+index 47f35a6..6203b3b 100644
+--- a/vendor/peanuts-native/engine/gfx/vk_android/vka_dev.c
++++ b/vendor/peanuts-native/engine/gfx/vk_android/vka_dev.c
+@@ -260,6 +260,9 @@ static int init_once(void) {
+     int mesh_qcom = mesh_ext && pdr0.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && !(mesh_env && *mesh_env);
+     int x_mesh = mesh_ext && !(mesh_env && !strcmp(mesh_env, "0")) && !mesh_qcom;
+     if (x_mesh) dext[ndext++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
++    const char *ahb_env = getenv("DM_VK_AHB");   // probe: =1 enables the Android hardware buffer extension for this run
++    int x_ahb = ahb_env && !strcmp(ahb_env, "1") && has_ext(de, nde, "VK_ANDROID_external_memory_android_hardware_buffer");
++    if (x_ahb) dext[ndext++] = "VK_ANDROID_external_memory_android_hardware_buffer";
+     int x_ph = has_ext(de, nde, "VK_QCOM_queue_perf_hint");
+     if (x_ph) dext[ndext++] = "VK_QCOM_queue_perf_hint";
+     // VK_EXT_device_fault: after a lost device, what the driver knows of the fault (the address a GPU access faulted on, the kind), printed with the hang (fault_report).
+@@ -354,6 +357,12 @@ static int init_once(void) {
+ #undef D
+     if (!fm5.maintenance5) vk.vkCmdBindIndexBuffer2KHR = NULL;   // bounded draw ranges
+     else if (core_m5) vk.vkCmdBindIndexBuffer2KHR = (PFN_vkCmdBindIndexBuffer2KHR)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBindIndexBuffer2");
++    {
++        const char *ahb_env2 = getenv("DM_VK_AHB");
++        int ahb_on = ahb_env2 && !strcmp(ahb_env2, "1");
++        int ahb_fn = vk.vkGetDeviceProcAddr(V.dev, "vkGetMemoryAndroidHardwareBufferANDROID") != NULL;
++        VLOG("AHB probe: extension %s, vkGetMemoryAndroidHardwareBufferANDROID %s", ahb_on ? "requested (DM_VK_AHB=1)" : "not requested", ahb_fn ? "present" : "absent");
++    }
+     VLOG("bounded index buffer bindings: %s", vk.vkCmdBindIndexBuffer2KHR ? (core_m5 ? "core 1.4" : "KHR_maintenance5") : "unavailable");
+     if (V.xfb && !(vk.vkCmdBindTransformFeedbackBuffersEXT && vk.vkCmdBeginTransformFeedbackEXT && vk.vkCmdEndTransformFeedbackEXT)) V.xfb = 0;   // transform feedback (vka_tf.c)
+     if (V.fb_loop && !vk.vkCmdSetAttachmentFeedbackLoopEnableEXT) V.fb_loop = 0;   // feedback loops

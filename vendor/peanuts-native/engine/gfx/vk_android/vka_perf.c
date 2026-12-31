@@ -118,7 +118,10 @@ uint64_t vka_floor_span_of(uint64_t f); uint64_t vka_frame_start_ns(uint64_t f);
 static void pace_tick(double period_s);
 static int rate_tint(int fps) { return fps >= 50 ? 1 : fps >= 30 ? 2 : 3; }
 static int load_tint(int pct) { return pct < 75 ? 1 : pct < 90 ? 2 : 3; }
+static void ts_start(void);
+static int ts_top(char *name, size_t n);
 static void stat_file_tick(void) {
+    ts_start();
     const char *path = getenv("NX_STAT_FILE");
     if (!path || !*path) return;
     static int64_t since; static int frames;
@@ -145,6 +148,8 @@ static void stat_file_tick(void) {
     fprintf(out, "FPS\t%d\t%d\n", fps, rate_tint(fps));
     fprintf(out, "MS\t%.1f\t%d\n", ms, rate_tint(fps));
     if (gpu > 0) fprintf(out, "GPU\t%.1f ms\t%d\n", gpu, load_tint((int)(gpu * 100 / ms)));
+    char tn[12]; int tp = ts_top(tn, sizeof tn);
+    if (tp >= 0) fprintf(out, "CPU\t%d%% %s\t%d\n", tp, tn, load_tint(tp));
     if (total > 0) { int used = (int)((total - avail_kb) * 100 / total); fprintf(out, "RAM\t%d%%\t%d\n", used, load_tint(used)); }
     if (pages > 0) fprintf(out, "APP\t%ldM\t0\n", pages * (sysconf(_SC_PAGESIZE) / 1024) / 1024);
     fclose(out);
@@ -398,6 +403,42 @@ static void ts_busiest(const tsnap *base, const tsnap *now, char *out, size_t n)
         o += (size_t)snprintf(out + o, n - o, "%s '%s' %.0f", k ? "," : "", nm, top[k].d / 1e6);
     }
 }
+static int g_top_pct = -1; static char g_top_name[32];   // under g_tsmu
+static int ts_top(char *name, size_t n) {
+    pthread_mutex_lock(&g_tsmu);
+    int p = g_top_pct; snprintf(name, n, "%s", g_top_name);
+    pthread_mutex_unlock(&g_tsmu);
+    return p;
+}
+static void ts_name(int tid, char *nm, size_t n) {
+    char path[64]; snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+    snprintf(nm, n, "?");
+    FILE *f = fopen(path, "re"); if (f) { if (fgets(nm, (int)n, f)) nm[strcspn(nm, "\n")] = 0; fclose(f); }
+}
+static void ts_cpu_report(const tsnap *now) {
+    static tsnap sec, five;
+    if (!sec.t) { sec = five = *now; return; }
+    if (now->t - sec.t >= 1000000000ull) {
+        int tid = 0; uint64_t best = 0;
+        for (int i = 0; i < now->n; i++)
+            for (int j = 0; j < sec.n; j++) if (sec.e[j].tid == now->e[i].tid) {
+                uint64_t d = now->e[i].ns > sec.e[j].ns ? now->e[i].ns - sec.e[j].ns : 0;
+                if (d > best) { best = d; tid = now->e[i].tid; }
+                break;
+            }
+        char nm[32]; ts_name(tid, nm, sizeof nm);
+        const char *s = strchr(nm, ' ');
+        pthread_mutex_lock(&g_tsmu);
+        g_top_pct = (int)(best * 100 / (now->t - sec.t)); snprintf(g_top_name, sizeof g_top_name, "%s", s ? s + 1 : nm);
+        pthread_mutex_unlock(&g_tsmu);
+        sec = *now;
+    }
+    if (now->t - five.t >= 5000000000ull) {
+        char b[220]; ts_busiest(&five, now, b, sizeof b);
+        VLOG("cpu: %s", b);
+        five = *now;
+    }
+}
 static void *ts_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "dm-lfthreads");
     tsnap *tmp = malloc(sizeof *tmp), *base = malloc(sizeof *base); if (!tmp || !base) return NULL;
@@ -414,6 +455,7 @@ static void *ts_main(void *a) {
         uint64_t since = q >= 0 ? g_tsq[q].since : 0, fq = q >= 0 ? g_tsq[q].f : 0;
         pthread_mutex_unlock(&g_tsmu);
         int ok = ts_read(tmp);
+        if (ok) ts_cpu_report(tmp);
         pthread_mutex_lock(&g_tsmu);
         if (q >= 0) {
             int got = 0;
@@ -427,6 +469,12 @@ static void *ts_main(void *a) {
     }
     return NULL;
 }
+static int g_ts_on;
+static void ts_create(void) {
+    pthread_t th;
+    if (ts_period_ms() > 0 && !pthread_create(&th, NULL, ts_main, NULL)) { pthread_detach(th); g_ts_on = 1; }
+}
+static void ts_start(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, ts_create); }
 void gpb_frame_extra(uint64_t f, char *out, size_t n) {
     static uint64_t proom, psub, penc, psave, ppw, ppl, pplb, ppln, pgv, pwr, pwo, pt, psc, pnn, pnns; static int init;
     static uint64_t pkept, pskip, pfill; uint64_t kept = 0, skip = 0, fill = 0; vka_pso_frame_waits(&kept, &skip, &fill);
@@ -434,7 +482,7 @@ void gpb_frame_extra(uint64_t f, char *out, size_t n) {
     uint64_t nn = 0, nns = 0; vka_tex_new_stats(&nn, &nns);
     uint64_t room = 0, sub = 0, enc = vka_enc_waits(), save = 0, pw = 0, pl = 0, plb = 0, pln = 0, gv = 0, wr = 0, wo = 0, t = ts_now(), sc = vka_worker_sub_cpu(); vka_worker_waits(&room, &sub); vka_pso_waits(&save, &pw);
     vka_mem_waits(&pl, &plb, &pln, &gv, &wr, &wo);
-    static int ts_on = -1; if (ts_on < 0) { ts_on = ts_period_ms() > 0; if (ts_on) { pthread_t th; if (pthread_create(&th, NULL, ts_main, NULL)) ts_on = 0; else pthread_detach(th); } }
+    ts_start();
     if (init && n) {
         snprintf(out, n, "game waited for the replay worker %.1f, replay recording %.1f (its CPU %.1f), replay waited for the encoder %.1f, cache save %.1f, waited for prewarm %.1f; "
                          "pool placement %.1f ms (%llu pools, %.1f MB), give-back %.1f ms, the pool table's lock waited for: replay %.1f, others %.1f; new images %llu, %.1f ms with their first content",
@@ -446,7 +494,7 @@ void gpb_frame_extra(uint64_t f, char *out, size_t n) {
                             (kept - pkept) / 1e6, (fill - pfill) / 1e6, (unsigned long long)(skip - pskip));
         o = strlen(out);
         if (pwn != ppwn && o < n) snprintf(out + o, n - o, "; waited for give-backs %.1f ms (%llu)", (pwns - ppwns) / 1e6, (unsigned long long)(pwn - ppwn));
-        if (ts_on && t - pt >= 100000000ull) {   // a long frame: the sampler names its busiest threads (read back at print time, gpb_gpu_extra)
+        if (g_ts_on && t - pt >= 100000000ull) {   // a long frame: the sampler names its busiest threads (read back at print time, gpb_gpu_extra)
             pthread_mutex_lock(&g_tsmu);
             int q = (int)(f % TS_REQ); g_tsq[q].f = f; g_tsq[q].since = pt; g_tsq[q].state = 1; g_tsq[q].s[0] = 0;
             pthread_cond_signal(&g_tscv);

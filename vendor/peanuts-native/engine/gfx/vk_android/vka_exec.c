@@ -567,13 +567,15 @@ static int g_ra_state[NSLOT], g_ra_up; static unsigned g_ra_first;   // g_ra_fir
 // Counters for the windowed reset lines (atomic: the helper, the replay thread and the encoder thread add to them)
 static _Atomic uint64_t g_rc_hit, g_rc_miss, g_rc_wait_ns, g_rc_main_n, g_rc_main_ns, g_rc_help_n, g_rc_help_main_ns, g_rc_help_chunk_ns, g_rc_part_n, g_rc_part_ns;
 static int ra_mode(void) { return VKA_ENV("DM_VK_RESET_MODE", 1); }
-// DM_VK_POOL_RESET: 1 (default) one vkResetCommandPool per slot; 0 one vkResetCommandBuffer per buffer. Read when the slot pools are made.
-static int pool_mode(void) { return VKA_ENV("DM_VK_POOL_RESET", 1); }
+// DM_VK_POOL_RESET: 0 (default) one vkResetCommandBuffer per buffer; 1 one vkResetCommandPool per slot. Read when the slot pools are made.
+static int pool_mode(void) { return VKA_ENV("DM_VK_POOL_RESET", 0); }
 static VkCommandPoolCreateFlags pool_flags(void) { return pool_mode() ? 0 : VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; }
 static void slot_reset(unsigned j) {
     if (pool_mode()) vk.vkResetCommandPool(V.dev, g_pool[j], 0);
     else vk.vkResetCommandBuffer(g_slot[j].cb, 0);
 }
+static _Atomic uint64_t g_rc_help_cpu_ns, g_rc_main_cpu_ns;
+static uint64_t thread_cpu_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void *ra_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&g_ra_mu);
@@ -582,8 +584,9 @@ static void *ra_main(void *arg) {
         if (i0 == NSLOT) { pthread_cond_wait(&g_ra_cv, &g_ra_mu); continue; }
         unsigned j = (g_ra_first + i0) % NSLOT;
         pthread_mutex_unlock(&g_ra_mu);
-        uint64_t t0 = now_ns();
+        uint64_t t0 = now_ns(), u0 = thread_cpu_ns();
         slot_reset(j);
+        atomic_fetch_add(&g_rc_help_cpu_ns, thread_cpu_ns() - u0);
         atomic_fetch_add(&g_rc_help_main_ns, now_ns() - t0); atomic_fetch_add(&g_rc_help_n, 1);
         if (ra_mode() == 2 && !pool_mode())
             for (unsigned i = 0; i < NCHUNK; i++) if (g_slot[j].x[i]) {
@@ -690,7 +693,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
     uint64_t tr0 = now_ns();
     g_cb = g_slot[k].cb;
     uint64_t tq0 = now_ns();
-    if (!ra_take(k)) { slot_reset(k); atomic_fetch_add(&g_rc_main_ns, now_ns() - tq0); atomic_fetch_add(&g_rc_main_n, 1); }
+    if (!ra_take(k)) { uint64_t u0 = thread_cpu_ns(); slot_reset(k); atomic_fetch_add(&g_rc_main_cpu_ns, thread_cpu_ns() - u0); atomic_fetch_add(&g_rc_main_ns, now_ns() - tq0); atomic_fetch_add(&g_rc_main_n, 1); }
     g_ss_rcb += now_ns() - tq0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t tq1 = now_ns(); vk.vkBeginCommandBuffer(g_cb, &bi); g_ss_bcb += now_ns() - tq1;
@@ -757,6 +760,8 @@ void vka_rp_sub_begin(uint64_t reserved) {   // known before texture prepare, no
                  mns / ms, (double)mn / sub, (unsigned long long)mn, wait / ms, (unsigned long long)hit, (unsigned long long)miss);
             VLOG("reset helper: %.2f ms each (main %.2f, chunks %.2f), %.2f resets each",
                  (double)(hm + hc) / ms, (double)hm / ms, (double)hc / ms, (double)hn / sub);
+            uint64_t hcpu = atomic_exchange(&g_rc_help_cpu_ns, 0), mcpu = atomic_exchange(&g_rc_main_cpu_ns, 0);
+            VLOG("reset cpu: main reset CPU time a submission, helper %.2f ms, replay thread %.2f ms", (double)hcpu / ms, (double)mcpu / ms);
             VLOG("reset parts (encoder or replay thread): %.2f ms each, %.2f resets each",
                  (double)pns / ms, (double)pn / sub);
         }
